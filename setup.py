@@ -1,29 +1,57 @@
 #!/usr/bin/env python
-from setuptools import setup, find_packages  # This setup relies on setuptools since distutils is insufficient and badly hacked code
+from pathlib import Path
 
-version = '1.0.0'
-author = 'Pascal Wolf'
-author_email = 'wolf@physik.uni-bonn.de'
+from setuptools import find_packages, setup
 
-with open('requirements.txt') as f:
-    required = f.read().splitlines()
+HERE = Path(__file__).resolve().parent
+VERSION = "1.0.0"
+AUTHOR = "Pascal Wolf"
+AUTHOR_EMAIL = "wolf@physik.uni-bonn.de"
+
+requirements = [
+    line.strip()
+    for line in (HERE / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.strip().startswith("#")
+]
 
 setup(
-    name='irrad_spectroscopy',
-    version=version,
-    description='Gamma and X-ray spectroscopy as well as dose rate calculations of radioactive samples.',
-    url='https://github.com/SiLab-Bonn/irrad_spectroscopy',
-    license='MIT License',
-    long_description='',
-    author=author,
-    maintainer=author,
-    author_email=author_email,
-    maintainer_email=author_email,
-    packages=find_packages(),
-    setup_requires=['setuptools'],
-    install_requires=required,
-    include_package_data=True,  # accept all data files and directories matched by MANIFEST.in or found in source control
-    package_data={'': ['README.*', 'VERSION'], 'docs': ['*'], 'examples': ['*']},
-    keywords=['silicon', 'irradiation', 'radioactivity', 'gamma', 'spectroscopy'],
-    platforms='any'
+    name="irrad_spectroscopy",
+    version=VERSION,
+    description=(
+        "Gamma and X-ray spectroscopy as well as dose rate calculations of "
+        "radioactive samples."
+    ),
+    long_description=(HERE / "README.md").read_text(encoding="utf-8"),
+    long_description_content_type="text/markdown",
+    url="https://github.com/SiLab-Bonn/irrad_spectroscopy",
+    license="MIT License",
+    author=AUTHOR,
+    maintainer=AUTHOR,
+    author_email=AUTHOR_EMAIL,
+    maintainer_email=AUTHOR_EMAIL,
+    packages=find_packages(include=["irrad_spectroscopy", "irrad_spectroscopy.*"]),
+    package_data={"irrad_spectroscopy": ["tables/*.yaml", "configs/*.yaml"]},
+    include_package_data=True,
+    install_requires=requirements,
+    extras_require={
+        "examples": ["jupyter", "pandas"],
+        "test": ["pytest"],
+    },
+    entry_points={
+        "console_scripts": [
+            "irrad-analyse-folder=irrad_spectroscopy.cli:main",
+            "irrad-summarize-folder=irrad_spectroscopy.summary:main",
+        ],
+    },
+    python_requires=">=3.8",
+    keywords=["silicon", "irradiation", "radioactivity", "gamma", "spectroscopy"],
+    classifiers=[
+        "Development Status :: 4 - Beta",
+        "Intended Audience :: Science/Research",
+        "License :: OSI Approved :: MIT License",
+        "Programming Language :: Python :: 3",
+        "Topic :: Scientific/Engineering :: Physics",
+    ],
+    platforms="any",
+    zip_safe=False,
 )

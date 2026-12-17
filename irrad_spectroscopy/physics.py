@@ -5,6 +5,7 @@ import numpy as np
 from scipy.integrate import quad
 from irrad_spectroscopy import xray_coefficient_table, xray_coefficient_table_file
 from irrad_spectroscopy.spec_utils import get_isotope_info
+from irrad_spectroscopy.config import get_config
 
 
 
@@ -227,8 +228,16 @@ def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, count
         mu, sigma, height = popt
         perr = pk['peak_fit']['perr']
 
-        # Net area from Gaussian fit
-        net_area = height * abs(sigma) * np.sqrt(2 * np.pi)
+        # Net area from Gaussian fit. ``height`` is counts per channel while
+        # ``sigma`` is in keV, so divide by the local energy step (keV/channel)
+        # to convert the integral to counts.
+        if energies is not None and len(energies) > 1:
+            step = float(np.interp(mu, energies[:-1], np.diff(energies)))
+            if step <= 0:
+                step = 1.0
+        else:
+            step = 1.0
+        net_area = height * abs(sigma) * np.sqrt(2 * np.pi) / step
 
         # Background under peak from fitted background
         bkg_popt = pk.get('background', {}).get('popt', [0, 0])
@@ -288,10 +297,15 @@ def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, count
         chi2_red = pk.get('peak_fit', {}).get('chi2_red', 999)
         sigma_at_bound = pk.get('peak_fit', {}).get('sigma_at_bound', False)
 
-        q_chi2 = chi2_red < 5
+        q_cfg = get_config().get("fitting", {}).get("quality", {})
+        q_chi2 = chi2_red < q_cfg.get("chi2_max", 5.0)
         q_sigma = not sigma_at_bound
-        q_ratio = 0.15 < ratio < 5.0 if counting_net > 0 else False
-        q_signif = significance >= 2
+        q_ratio = (
+            q_cfg.get("ratio_min", 0.15) < ratio < q_cfg.get("ratio_max", 5.0)
+            if counting_net > 0
+            else False
+        )
+        q_signif = significance >= q_cfg.get("significance_min", 2.0)
         n_fail = sum([not q_chi2, not q_sigma, not q_ratio, not q_signif])
 
         activities[name] = {

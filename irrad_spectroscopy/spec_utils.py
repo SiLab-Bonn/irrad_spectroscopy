@@ -7,6 +7,7 @@ import datetime
 import logging
 import xml.etree.ElementTree as ET
 import irrad_spectroscopy as isp
+from irrad_spectroscopy.config import get_config
 import numpy as np
 from pathlib import Path
 from collections import OrderedDict
@@ -16,8 +17,61 @@ from scipy.interpolate import interp1d
 logger = logging.getLogger(__name__)
 
 
+# Detector identification from the .Spe header ($SPEC_REM).  GammaVision writes
+# DET# (the number configured in the acquisition PC) and DETDESC# (which
+# contains the detector serial number).  The serial number is the reliable
+# identifier: the DET# assignment is not unique across laptops.  The mappings
+# are configuration-driven (see ``config.DEFAULT_CONFIG["detectors"]``).
+def _detector_maps():
+    serial_map = {}
+    detnum_map = {}
+    for name, info in get_config().get("detectors", {}).items():
+        if isinstance(info, dict):
+            serial = info.get("serial")
+            detnum = info.get("detnum")
+        else:
+            serial, detnum = info, None
+        if serial:
+            serial_map[str(serial)] = name
+        if detnum is not None:
+            detnum_map[str(detnum)] = name
+    return serial_map, detnum_map
+
+
+def _detector_from_header(spe_path):
+    """Read the detector from the .Spe header ($SPEC_REM DET#/DETDESC#)."""
+    try:
+        with open(spe_path, "rb") as f:
+            lines = [
+                f.readline().decode("ascii", errors="ignore").strip()
+                for _ in range(50)
+            ]
+    except OSError:
+        return None, None
+
+    detnum = None
+    serial = None
+    for line in lines:
+        if line.startswith("DET#"):
+            detnum = line.split("#", 1)[1].strip()
+        elif line.startswith("DETDESC#"):
+            m = re.search(r"\bSN\s*[:#]?\s*(\d+)", line, re.IGNORECASE)
+            if m:
+                serial = m.group(1)
+    serial_map, detnum_map = _detector_maps()
+    detector = serial_map.get(serial)
+    if detector is None and detnum is not None:
+        detector = detnum_map.get(detnum)
+    return detector, serial
+
+
 def detect_detector(spe_path):
-    """Detect detector (D1/D5) from .Spe filename.
+    """Detect the detector from the .Spe filename or header.
+
+    The filename is checked first (``_D1``/``-D1``, ``_D5``/``-D5``, ...).  If the
+    filename carries no detector tag (e.g. ``SID-007a-SiLAB-LHCb-gluetesti.Spe``),
+    fall back to the ``DET#`` / ``DETDESC#`` fields in the file header, using the
+    detector serial number.
 
     Parameters
     ----------
@@ -30,11 +84,18 @@ def detect_detector(spe_path):
         Detector identifier (e.g. 'D1', 'D5') or None if not detected
     """
     name = Path(spe_path).stem.upper()
-    if "_D1" in name or "-D1" in name:
-        return "D1"
-    if "_D5" in name or "-D5" in name:
-        return "D5"
-    return None
+    pattern = get_config().get("paths", {}).get(
+        "detector_name_regex", r"(?:^|[_-])(D\d+)(?:[_-]|$)"
+    )
+    m = re.search(pattern, name, re.IGNORECASE)
+    if m:
+        raw = m.group(1)
+        for det_name in get_config().get("detectors", {}):
+            if det_name.lower() == raw.lower():
+                return det_name
+        return raw.upper()
+    detector, _ = _detector_from_header(spe_path)
+    return detector
 
 
 def get_measurement_date(spe_path):
@@ -201,6 +262,164 @@ def rough_calibration_from_peaks(counts, e_peak1=511.062, e_peak2=1460.8, search
     return energy_cal, [a, b, 0.0], ch1, ch2
 
 
+def find_background_near(signal_path, search_roots=None, max_parent_levels=3,
+                         prefer_earlier=True):
+    """Find the background spectrum closest in time to a signal measurement.
+
+    Looks for background folders (named ``Untergrund`` / ``background`` /
+    ``Background``) next to or above the signal folder, e.g.::
+
+        HZ-260113-02-PE/HZ-260113-02-PE_G_D1_30cm.Spe
+        Untergrund/D1/Untergrund-2026-01-12_D1_270ks.Spe      <- picked
+        Untergrund/D5/Untergrund_260112_D5_248ks.Spe
+
+    Backgrounds of the signal's own detector are preferred (sub-folder or file
+    name); among those, the one whose measurement date is closest to the
+    signal's date wins. Measurement dates are read from the ``$DATE_MEA``
+    header, with the file name as a fallback.
+
+    Parameters
+    ----------
+    signal_path : str or Path
+        Path to the signal .Spe file
+    search_roots : sequence of str or Path, optional
+        Extra directories to search (recursively). By default the parent
+        directories of the signal folder (and the current working directory)
+        are scanned for background folders.
+    max_parent_levels : int
+        How many parent directories above the signal folder to scan.
+    prefer_earlier : bool
+        On a tie, prefer a background measured before the signal.
+
+    Returns
+    -------
+    tuple
+        (background_path, delta_days, info) - ``background_path`` is None if
+        nothing was found. ``delta_days`` is the signed difference
+        (background - signal) in days, ``info`` a short description string.
+    """
+    signal_path = Path(signal_path).resolve()
+    detector = detect_detector(signal_path)
+    sig_date = get_measurement_date(signal_path)
+
+    configured = get_config().get("paths", {}).get(
+        "background_dirs", ["Untergrund", "background", "backgrounds", "hintergrund"]
+    )
+    bg_dir_names = {d.lower() for d in configured} | {
+        "untergrund", "background", "backgrounds", "hintergrund"
+    }
+
+    # Base roots: the signal folder plus its ancestors, any explicitly given
+    # roots (and their ancestors), and the current working directory.
+    roots = [signal_path.parent]
+    if search_roots is not None:
+        roots[0:0] = [Path(r).resolve() for r in search_roots]
+    roots.append(Path.cwd())
+
+    expanded = []
+    for root in roots:
+        root = Path(root).resolve()
+        chain = [root]
+        for level in range(1, max_parent_levels + 1):
+            try:
+                chain.append(root.parents[level - 1])
+            except IndexError:
+                break
+        for r in chain:
+            if r not in expanded:
+                expanded.append(r)
+
+    candidates = []
+    seen_dirs = set()
+    for root in expanded:
+        if not root.is_dir():
+            continue
+        bg_dirs = [d for d in root.iterdir()
+                   if d.is_dir() and d.name.lower() in bg_dir_names]
+        if root.name.lower() in bg_dir_names:
+            bg_dirs.append(root)
+        for bg_dir in bg_dirs:
+            if bg_dir in seen_dirs:
+                continue
+            seen_dirs.add(bg_dir)
+            if detector and (bg_dir / detector).is_dir():
+                scan_dirs = [(bg_dir / detector, f"{bg_dir.name}/{detector}")]
+            else:
+                scan_dirs = [(bg_dir, bg_dir.name)]
+            for scan_dir, label in scan_dirs:
+                for pat in ("*.Spe", "*.spe"):
+                    candidates.extend((f, label) for f in sorted(scan_dir.rglob(pat)))
+
+    # de-duplicate and drop the signal itself
+    unique = []
+    seen = set()
+    for c, label in candidates:
+        rc = c.resolve()
+        if rc == signal_path or rc in seen:
+            continue
+        seen.add(rc)
+        unique.append((rc, label))
+
+    if not unique:
+        return None, None, "no background folder found"
+
+    scored = []
+    for cand, label in unique:
+        cand_det = detect_detector(cand)
+        det_match = bool(detector) and cand_det == detector
+        cand_date = get_measurement_date(cand)
+        if cand_date is None:
+            cand_date = _date_from_filename(cand)
+        if cand_date is None or sig_date is None:
+            delta = None
+            sort_key = (1e9, 0.0)
+        else:
+            delta = (cand_date - sig_date).total_seconds() / 86400.0
+            key = abs(delta)
+            if prefer_earlier and delta > 0:
+                # tiny penalty for backgrounds measured after the signal
+                key += 1e-6
+            sort_key = (0.0, key)
+        scored.append((0 if det_match else 1,) + sort_key + (delta, cand, label))
+
+    scored.sort(key=lambda t: (t[0], t[1], t[2]))
+    _, _, _, delta, best, label = scored[0]
+
+    if delta is None:
+        info = f"from {label}, date unknown"
+    else:
+        info = f"from {label}, {delta:+.1f} d relative to signal"
+    if len(scored) > 1:
+        n_same = sum(1 for s in scored if s[0] == 0)
+        if detector and n_same:
+            info += f", {n_same} {detector} background(s) available"
+
+    return best, delta, info
+
+
+def _date_from_filename(path):
+    """Parse a measurement date from a .Spe file name (fallback).
+
+    Understands ``2026-01-12``, ``260112`` and ``20260112`` patterns.
+    """
+    name = Path(path).name
+    m = re.search(r"(20\d{2})[-_](\d{2})[-_](\d{2})", name)
+    if m:
+        try:
+            return datetime.datetime(int(m.group(1)), int(m.group(2)),
+                                     int(m.group(3)))
+        except ValueError:
+            pass
+    m = re.search(r"(?<!\d)(2[0-9])([01][0-9])([0-3][0-9])(?!\d)", name)
+    if m:
+        try:
+            return datetime.datetime(2000 + int(m.group(1)), int(m.group(2)),
+                                     int(m.group(3)))
+        except ValueError:
+            pass
+    return None
+
+
 def find_spe_files(folder):
     """Find signal and background .Spe files in a folder.
 
@@ -225,7 +444,12 @@ def find_spe_files(folder):
     if not spe_files:
         raise FileNotFoundError(f"No .Spe files found in {folder}")
 
-    bg_keywords = ["untergrund", "bg", "background", "hintergrund"]
+    bg_keywords = [
+        k.lower() for k in get_config().get("paths", {}).get(
+            "background_keywords",
+            ["untergrund", "bg", "background", "hintergrund"],
+        )
+    ]
     signal_files = []
     background_files = []
 
@@ -827,3 +1051,182 @@ def download_strlschv_table(outfile=None):
 
     logger.info("Written %d isotopes to %s", len(data), out)
     return output
+
+
+def _mass_from_gxml(gxml_path):
+    """Extract sample mass (g) from a GammaVision .gxml SAMPLE block."""
+    try:
+        text = Path(gxml_path).read_text(errors="ignore")
+    except OSError:
+        return None
+    blocks = re.findall(r"<SAMPLE>\s*\n(.*?)</SAMPLE>", text, re.S)
+    for block in reversed(blocks):
+        m = re.search(r"<MASS[^>]*>\s*([0-9]*\.?[0-9]+(?:[Ee][+-]?\d+)?)", block)
+        if m:
+            try:
+                value = float(m.group(1))
+            except ValueError:
+                continue
+            if value > 0:
+                return value
+    return None
+
+
+def _mass_from_text_report(txt_path):
+    """Extract 'Mass: <value> g' from a GammaVision text report."""
+    try:
+        lines = Path(txt_path).read_text(errors="ignore").splitlines()
+    except OSError:
+        return None
+    for i, line in enumerate(lines):
+        if line.strip().rstrip(":").lower() != "mass":
+            continue
+        for nxt in lines[i + 1 : i + 6]:
+            s = nxt.strip()
+            if not s:
+                continue
+            m = re.search(
+                r"([0-9]*\.?[0-9]+(?:[Ee][+-]?\d+)?)\s*"
+                r"(?:±\s*[0-9.]+(?:[Ee][+-]?\d+)?\s*)?(kg|g|mg)\b",
+                s,
+                re.I,
+            )
+            if not m:
+                m = re.search(r"([0-9]*\.?[0-9]+(?:[Ee][+-]?\d+)?)", s)
+                if not m:
+                    continue
+                value = float(m.group(1))
+                unit = ""
+            else:
+                value = float(m.group(1))
+                unit = (m.group(2) or "").lower()
+            if unit == "kg":
+                value *= 1000.0
+            elif unit == "mg":
+                value /= 1000.0
+            if value > 0:
+                return value
+    return None
+
+
+def _mass_from_xlsx(xlsx_path):
+    """Extract the first numeric value under a 'Masse [g]' column from xlsx."""
+    import zipfile
+
+    def _local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    def _col_of(ref):
+        return "".join(ch for ch in ref if ch.isalpha())
+
+    try:
+        with zipfile.ZipFile(xlsx_path) as zf:
+            names = zf.namelist()
+            shared = []
+            if "xl/sharedStrings.xml" in names:
+                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in root:
+                    if _local(si.tag) != "si":
+                        continue
+                    shared.append(
+                        "".join((t.text or "") for t in si.iter() if _local(t.tag) == "t")
+                    )
+            sheet_name = None
+            for n in names:
+                if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"):
+                    sheet_name = n
+                    break
+            if sheet_name is None:
+                return None
+            root = ET.fromstring(zf.read(sheet_name))
+    except (OSError, KeyError, ValueError, Exception):
+        return None
+
+    def cell_value(cell):
+        ctype = cell.attrib.get("t", "")
+        v = next((c for c in cell if _local(c.tag) == "v"), None)
+        if ctype == "s" and v is not None and v.text:
+            try:
+                return shared[int(v.text)]
+            except (ValueError, IndexError):
+                return None
+        if ctype == "inlineStr":
+            return "".join(
+                (t.text or "") for t in cell.iter() if _local(t.tag) == "t"
+            )
+        if v is not None and v.text:
+            try:
+                return float(v.text)
+            except ValueError:
+                return v.text
+        return None
+
+    rows = []
+    for elem in root.iter():
+        if _local(elem.tag) == "row":
+            rows.append({_col_of(c.attrib.get("r", "")): cell_value(c) for c in elem})
+    target_col = None
+    header_row = -1
+    for r_idx, row in enumerate(rows):
+        for col, val in row.items():
+            if isinstance(val, str) and "masse" in val.lower() and "g" in val.lower():
+                target_col = col
+                header_row = r_idx
+                break
+        if target_col:
+            break
+    if not target_col:
+        return None
+    for row in rows[header_row + 1 :]:
+        val = row.get(target_col)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    return None
+
+
+def read_sample_mass(spe_path):
+    """Try to read the sample mass in grams from metadata in the same folder.
+
+    Checks, in order:
+      1. a GammaVision .gxml matching the spectrum filename (``<SAMPLE><MASS>``),
+      2. a GammaVision text report containing a ``Mass:`` entry,
+      3. an Excel sheet with a ``Masse [g]`` column.
+
+    Returns ``(mass_g, source_description)`` or ``(None, None)``.
+    """
+    if not get_config().get("paths", {}).get("read_mass_from_metadata", True):
+        return None, None
+    spe_path = Path(spe_path)
+    folder = spe_path.parent
+    stem = spe_path.stem
+
+    # 1. matching gxml
+    gxmls = [p for p in folder.glob("*.gxml") if "peaksearch" not in p.name.lower()]
+    exact = [p for p in gxmls if p.stem == stem]
+    if not exact:
+        exact = [
+            p for p in gxmls
+            if stem.startswith(p.stem) or p.stem.startswith(stem)
+        ]
+    if not exact and len(gxmls) == 1:
+        exact = gxmls
+    for path in exact:
+        mass = _mass_from_gxml(path)
+        if mass is not None:
+            return mass, f"GammaVision gxml ({path.name})"
+
+    # 2. GammaVision text report
+    txts = [p for p in folder.glob("*.txt") if p.name != "analysis_log.txt"]
+    txts.sort(key=lambda p: 0 if "report" in p.name.lower() else 1)
+    for path in txts:
+        mass = _mass_from_text_report(path)
+        if mass is not None:
+            return mass, f"GammaVision report ({path.name})"
+
+    # 3. Excel absorption correction sheet
+    for path in folder.glob("*.xlsx"):
+        mass = _mass_from_xlsx(path)
+        if mass is not None:
+            return mass, f"Excel sheet ({path.name})"
+
+    return None, None

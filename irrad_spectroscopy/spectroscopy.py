@@ -1050,7 +1050,14 @@ def fit_peak(x, y, mu_est, sigma_est, bkg_est):
         Dictionary with fit parameters, errors, integration limits, and
         background info. None if fit failed.
     """
-    fit_half = max(8 * abs(sigma_est), 5.0)
+    from irrad_spectroscopy.config import get_config
+
+    fit_cfg = get_config().get("fitting", {})
+    fit_half_sigma = fit_cfg.get("fit_half_sigma", 8.0)
+    fit_half_min = fit_cfg.get("fit_half_min_keV", 5.0)
+    mu_tol = fit_cfg.get("mu_tolerance_keV", 3.0)
+    sigma_lo, sigma_hi = fit_cfg.get("sigma_bounds_keV", [0.3, 2.5])
+    fit_half = max(fit_half_sigma * abs(sigma_est), fit_half_min)
     step = x[1] - x[0] if len(x) > 1 else 1.0
     low = max(int((mu_est - fit_half - x[0]) / step), 0)
     high = min(int((mu_est + fit_half - x[0]) / step) + 1, len(x))
@@ -1060,13 +1067,15 @@ def fit_peak(x, y, mu_est, sigma_est, bkg_est):
     y_fit = y[low:high]
     try:
         h_est = max(y_fit.max() - bkg_est, 1)
-        sigma_lo, sigma_hi = 0.3, 2.5
         popt, pcov = curve_fit(
             gauss,
             x_fit,
             y_fit,
             p0=(mu_est, sigma_est, h_est),
-            bounds=([mu_est - 3, sigma_lo, 0], [mu_est + 3, sigma_hi, h_est * 100]),
+            bounds=(
+                [mu_est - mu_tol, sigma_lo, 0],
+                [mu_est + mu_tol, sigma_hi, h_est * 100],
+            ),
             sigma=np.sqrt(np.maximum(y_fit, 1)),
             absolute_sigma=True,
             maxfev=5000,

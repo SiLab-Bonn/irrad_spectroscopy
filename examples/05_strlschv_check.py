@@ -101,10 +101,14 @@ sum_bg_ratio = sum(
     r["ratio_Bq_g"] for r in strl_results.values()
     if r["in_table"] and r["Bq_g_limit"] < float("inf")
 )
+sum_activity_ratio = sum(
+    r["ratio_Bq"] for r in strl_results.values()
+    if r["in_table"]
+)
 
-print(f"\n  Summenformel (Bq):   sum(Ai / FGi) = {sum_ratio:.6f}")
+print(f"\n  Summenformel (Bq):   sum(Ai / FGi) = {sum_activity_ratio:.6f}")
 print(f"  Summenformel (Bq/g): sum(Ci / FGi) = {sum_bg_ratio:.6f}")
-if sum_ratio < 1.0 and sum_bg_ratio < 1.0:
+if sum_bg_ratio < 1.0:
     print(f"\n  RESULT: PASS — uneingeschränkte Freigabe möglich")
 else:
     print(f"\n  RESULT: FAIL — Freigabe nicht möglich")

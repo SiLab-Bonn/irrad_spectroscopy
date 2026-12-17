@@ -113,7 +113,9 @@ def check_strlschv(iso_activity, sample_mass_g, table_file=None):
     results : dict
         Per-isotope results with activity, Bq/g, limits, ratios, and status
     sum_ci_fgi : float
-        Summenformel sum(Ai / FGi) — must be < 1 for free release
+        Summenformel sum(Ci / FGi) using the specific-activity Freigrenzen of
+        Anlage 4 Spalte 3 (uneingeschränkte Freigabe fester/flüssiger Stoffe,
+        Bq/g) — must be < 1 for free release.
     """
     limits = get_strlschv_limits()
     results = {}
@@ -155,7 +157,10 @@ def check_strlschv(iso_activity, sample_mass_g, table_file=None):
         ratio_Bq = activity / limit["Bq"] if limit["Bq"] and limit["Bq"] > 0 else 0
         ratio_Bq_g = Bq_g / limit["Bq_g"] if limit["Bq_g"] and limit["Bq_g"] < float("inf") else 0
 
-        sum_ci_fgi += ratio_Bq
+        # Anlage 4 Erläuterung zu Spalten 2 und 3: for the specific-activity
+        # (uneingeschränkte Freigabe) path the Summenformel is sum(Ci/FGi) with
+        # Ci in Bq/g and FGi from Spalte 3 in Bq/g — not Ai/FGi from Spalte 2.
+        sum_ci_fgi += ratio_Bq_g
 
         results[iso] = {
             "activity": activity,

@@ -32,43 +32,117 @@ Originally developed for spectroscopic analysis of proton-irradiated semiconduct
 ```bash
 python -m venv venv
 source venv/bin/activate
-pip install numpy scipy pyyaml matplotlib pytest
-pip install -e .
+pip install -e ".[test,examples]"
 ```
 
-### Install with conda
+### Install with pip (from a wheel or source checkout)
 
 ```bash
-conda install -y numpy scipy pyyaml matplotlib jupyter pandas pytest
-python setup.py develop
+pip install .
 ```
 
 ## Quick Start
 
 ### Analysis Script
 
-The package includes a generic analysis script for analyzing measurement folders:
+After installation, the command-line analysis tool is available as
+`irrad-analyse-folder`:
 
 ```bash
 # Analyze a measurement folder (auto-detects calibration and background)
-python irrad_spectroscopy/scripts/analyse_folder.py /path/to/measurement/folder
+irrad-analyse-folder /path/to/measurement/folder
 
 # With specific options
-python irrad_spectroscopy/scripts/analyse_folder.py /path/to/folder --distance 20 --mass 50
+irrad-analyse-folder /path/to/folder --distance 20 --mass 50
 
 # Use rough calibration from annihilation and K-40 peaks
-python irrad_spectroscopy/scripts/analyse_folder.py /path/to/folder --rough-calibration
+irrad-analyse-folder /path/to/folder --rough-calibration
 
 # Override background file
-python irrad_spectroscopy/scripts/analyse_folder.py /path/to/folder --background /path/to/background.Spe
+irrad-analyse-folder /path/to/folder --background /path/to/background.Spe
+
+# The sample mass is read from GammaVision metadata when --mass is omitted
+irrad-analyse-folder /path/to/folder --auto-identify
+
+# Discover all measurement folders below a parent directory (recursively)
+irrad-analyse-folder /path/to/measurements/2026 --auto-identify
 ```
 
+If the given path does not contain `.Spe` files directly, the CLI recursively
+discovers measurement subfolders while skipping background (`Untergrund`),
+calibration, `output`, cache and virtualenv directories. If several folders are
+found, each is analysed independently (`<folder>/output` by default).
+
+### Measurement Summary
+
+After analyses have been run, create an HTML overview of all measurement
+reports in a folder (e.g. `Messungen/`):
+
+```bash
+irrad-summarize-folder /path/to/Messungen
+# optional: -o summary.html --title "My measurements"
+```
+
+It scans recursively for `*_peak_review.html`, extracts the summary data and
+writes `<folder>/summary.html` with isotope activities, total dose, StrlSchV
+result, peak pass counts and relative links to each detailed report and log.
+
 The script automatically:
-- Detects detector type (D1/D5) from filename
+- Detects detector type (D1/D5) from filename or GammaVision header
 - Finds signal and background files
 - Selects best calibration by date
 - Generates PDF plots and interactive HTML report
 - Calculates activity, dose rate, and StrlSchV compliance
+
+### Configuration
+
+The built-in defaults match the HISKP/Bonn setup (D1/D5/D3 detectors, GammaVision
+directory layout, StrlSchV Anlage 4). Any part can be overridden with a YAML
+file passed via `--config`:
+
+```bash
+irrad-analyse-folder /path/to/folder --config my_config.yaml
+```
+
+A complete reference configuration is shipped as
+`irrad_spectroscopy/configs/hiskp.yaml`. Common overrides:
+
+```yaml
+detectors:
+  D1: {serial: "18066047", detnum: "5"}
+  HPGe2: {serial: "12345678"}
+
+paths:
+  calibration_dirs: [Caliibrations, Calibration]
+  background_dirs: [Untergrund, background]
+
+calibration:
+  anchors:
+    - {name: K40, energy: 1460.83}
+    - {name: Tl208, energy: 2614.53}
+    - {name: Annih, energy: 511.0}
+
+isotopes:
+  search: [48_V, 22_Na, 82_Br, 122_Sb]
+
+fitting:
+  sigma_keV: 0.65
+  sigma_bounds_keV: [0.3, 2.5]
+  quality: {chi2_max: 5.0, ratio_min: 0.15, ratio_max: 5.0, significance_min: 2.0}
+
+geometry:
+  distance_cm: 30
+
+regulatory:
+  backend: strlschv_de   # or "none"
+
+report:
+  plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js
+```
+
+For fully offline reports, point `report.plotly_js` at a local Plotly JS file;
+it will be embedded into the generated HTML. Use `--detector`, `--distance`
+and `--mass` for per-run overrides.
 
 ### Folder Structure
 
