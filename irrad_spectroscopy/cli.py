@@ -493,17 +493,28 @@ def _process_folder(folder, args):
         if unassigned:
             print(f"\nUnassigned significant peaks: {len(unassigned)}")
             for p in unassigned:
-                cands = p.get('candidates') or []
+                parts = []
+                xr = p.get('xray_candidates') or []
+                if xr:
+                    parts.append('X-ray: ' + "; ".join(
+                        f"{x['name']} @ {x['line_energy']:.2f} keV ({x['confidence']})"
+                        for x in xr[:3]
+                    ))
                 if p.get('natural_background'):
-                    cand_str = f"natural background: {p['natural_background']}"
+                    parts.append(f"natural background: {p['natural_background']}")
                 else:
+                    cands = p.get('candidates') or []
                     cand_str = "; ".join(
                         f"{c['isotope']} @ {c['line_energy']:.2f} keV "
                         f"(p={c['probability']:.2f}, {c['confidence']}, "
                         f"{c['n_corroborating']}/{c['n_expected']} co-lines)"
                         for c in cands[:3]
-                    ) or "no gamma-table match"
-                print(f"  E={p['energy']:8.2f} keV  net={p['net_area']:8.1f}  "
+                    )
+                    if cand_str:
+                        parts.append(cand_str)
+                cand_str = " | ".join(parts) or "no gamma-table match"
+                net_area = p.get('net_area', 0.0)
+                print(f"  E={p['energy']:8.2f} keV  net={net_area:8.1f}  "
                       f"signif={p['significance']:4.1f}σ  -> {cand_str}")
         else:
             print("\nNo unassigned significant peaks found.")

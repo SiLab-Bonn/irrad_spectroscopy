@@ -89,7 +89,8 @@ DEFAULT_CONFIG = {
         "sigma_bounds_keV": [0.3, 2.5],
         "mu_tolerance_keV": 3.0,
         "fit_half_sigma": 8.0,
-        "fit_half_min_keV": 5.0,
+        "fit_half_min_keV": 10.0,
+        "fit_half_max_keV": 50.0,
         "peak_height_significance": 3.0,
         "quality": {
             "chi2_max": 5.0,

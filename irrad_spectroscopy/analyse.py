@@ -220,6 +220,161 @@ def _load_full_gamma_table():
     return table
 
 
+_XRAY_LINES = None
+_XRAY_BY_ELEMENT = None
+
+
+def _load_xray_lines():
+    """Load X-ray emission lines from the bundled x-ray table.
+
+    Returns a list of dicts with element, shell transition (e.g. ``Kα1``) and
+    energy in keV. Source table: ``tables/xray_table.yaml`` (Harvard JPNM
+    X-ray emission energies).
+    """
+    global _XRAY_LINES, _XRAY_BY_ELEMENT
+    if _XRAY_LINES is not None:
+        return _XRAY_LINES
+    from irrad_spectroscopy import element_table, xray_table
+
+    # Exclude elements that do not occur in normal shielding/construction
+    # materials (radioactive or purely synthetic elements) to avoid absurd
+    # matches such as At/Rn/Po fluorescence.
+    z_map = element_table.get("Z", {})
+    excluded_z = {43, 61, 84, 85, 86, 87, 88, 89, 91}
+
+    lines = []
+    for key, value in (xray_table.get("xrays") or {}).items():
+        try:
+            energy = float(value)
+        except (TypeError, ValueError):
+            continue
+        parts = key.split("_")
+        element = parts[0]
+        z = z_map.get(element)
+        if z is None or z > 92 or z in excluded_z:
+            continue
+        if len(parts) >= 3:
+            shell = parts[1]
+            sub = "".join(parts[2:])
+            sub = sub.replace("a", "α").replace("b", "β").replace("g", "γ")
+            transition = f"{shell}{sub}"
+        else:
+            transition = "_".join(parts[1:]) or "X"
+        lines.append(
+            {
+                "element": element,
+                "transition": transition,
+                "shell": transition[:1],
+                "energy": energy,
+                "key": key,
+            }
+        )
+    _XRAY_LINES = lines
+    by_el = {}
+    for line in lines:
+        by_el.setdefault(line["element"], []).append(line)
+    _XRAY_BY_ELEMENT = by_el
+    return _XRAY_LINES
+
+
+def match_xray_lines(energy, max_matches=12):
+    """Return X-ray fluorescence lines near ``energy`` (keV).
+
+    Uses the same energy tolerance as gamma-line matching; the result is
+    sorted by distance to the observed peak energy.
+    """
+    if _XRAY_LINES is None:
+        _load_xray_lines()
+    cfg = get_config().get("auto_identify", {})
+    tol = max(
+        cfg.get("match_tolerance_keV", 0.8),
+        cfg.get("match_tolerance_frac", 0.0008) * float(energy),
+    )
+    matches = []
+    for line in _XRAY_LINES:
+        delta = float(energy) - line["energy"]
+        if abs(delta) <= tol:
+            matches.append(
+                {
+                    "element": line["element"],
+                    "transition": line["transition"],
+                    "line_energy": round(line["energy"], 4),
+                    "delta_keV": round(delta, 3),
+                }
+            )
+    matches.sort(key=lambda m: abs(m["delta_keV"]))
+    return matches[:max_matches]
+
+
+def identify_xray_fluorescence(energy, line_present=None, max_candidates=4):
+    """Match an observed peak to X-ray fluorescence lines with co-line checks.
+
+    ``line_present(line_energy)`` is an optional callable that reports whether
+    another line of the same element (e.g. Pb Kα2 or Pb Kβ1) is visible in the
+    spectrum. Candidates with corroborating sibling lines are ranked first.
+    """
+    matches = match_xray_lines(energy)
+    if not matches:
+        return []
+    if _XRAY_BY_ELEMENT is None:
+        _load_xray_lines()
+
+    out = []
+    seen = set()
+    for m in matches:
+        element = m["element"]
+        transition = m["transition"]
+        if (element, transition) in seen:
+            continue
+        seen.add((element, transition))
+        siblings = [
+            ln
+            for ln in _XRAY_BY_ELEMENT.get(element, [])
+            if ln["shell"] == transition[:1] and ln["transition"] != transition
+        ]
+        present = []
+        absent = []
+        for ln in siblings:
+            if line_present is None:
+                continue
+            try:
+                ok = bool(line_present(ln["energy"]))
+            except Exception:
+                ok = False
+            if ok:
+                present.append(round(ln["energy"], 2))
+            else:
+                absent.append(round(ln["energy"], 2))
+        n_sib = len(present)
+        if line_present is None:
+            confidence = "unverified"
+        elif n_sib >= 1:
+            confidence = "strong" if n_sib >= 2 else "likely"
+        else:
+            confidence = "tentative"
+        out.append(
+            {
+                "name": f"{element} {transition}",
+                "element": element,
+                "transition": transition,
+                "line_energy": m["line_energy"],
+                "delta_keV": m["delta_keV"],
+                "n_corroborating": n_sib,
+                "n_expected": len(siblings),
+                "corroborating_energies": present,
+                "absent_energies": absent,
+                "confidence": confidence,
+            }
+        )
+    out.sort(
+        key=lambda c: (
+            -c["n_corroborating"],
+            abs(c["delta_keV"]),
+        )
+    )
+    return out[:max_candidates]
+
+
 def find_unassigned_peaks(
     sig_energies,
     sig_counts,
@@ -285,7 +440,8 @@ def find_unassigned_peaks(
         if sm[j] < 2.5 * noise_sm[j]:
             continue
         mu_est = float(E[j])
-        result = fit_peak(E, net, mu_est, sigma_keV, 0.0)
+        yerr_unassigned = np.sqrt(np.maximum(sig + bg, 1.0))
+        result = fit_peak(E, net, mu_est, sigma_keV, 0.0, yerr=yerr_unassigned)
         if result is None:
             continue
         mu, sigma, height = result["popt"]
@@ -310,15 +466,24 @@ def find_unassigned_peaks(
             continue
         if any(abs(mu - c["energy"]) < 3.0 for c in candidates):
             continue
+        bkg_popt = result.get("background", {}).get("popt", [0.0, 0.0])
+        energy_val = round(mu, 2)
+        bkg_slope = float(bkg_popt[0])
+        bkg_level = float(bkg_slope * energy_val + bkg_popt[1])
+        int_lims = result.get("int_lims", (mu - 3 * sigma, mu + 3 * sigma))
         candidates.append(
             {
-                "energy": round(mu, 2),
+                "energy": energy_val,
                 "sigma": round(sigma, 3),
                 "height": round(height, 1),
                 "net_area": round(net_area, 1),
                 "net_area_err": round(net_area_err, 1),
                 "significance": round(significance, 1),
                 "sigma_at_bound": bool(result.get("sigma_at_bound", False)),
+                "chi2_red": round(float(result.get("chi2_red", 0.0)), 2),
+                "int_lims": [round(float(int_lims[0]), 2), round(float(int_lims[1]), 2)],
+                "bkg_slope": round(bkg_slope, 8),
+                "bkg_level": round(bkg_level, 3),
             }
         )
 
@@ -392,7 +557,16 @@ def identify_unassigned_peaks(
         e0 = float(peak["energy"])
         tol0 = tolerance(e0)
 
-        # Mark residual natural-background / X-ray lines instead of proposing
+        # X-ray fluorescence lines (e.g. Pb/Bi K-alpha from shielding) often
+        # fall in the low-energy region of a gamma spectrum and can look like
+        # weak sample lines. Check them against the bundled X-ray table using
+        # sibling lines (K-alpha / K-beta) as corroboration.
+        xray_candidates = identify_xray_fluorescence(
+            e0,
+            line_present=lambda le: line_present(le, e0),
+        )
+
+        # Mark residual natural-background lines instead of proposing
         # a sample isotope for them.
         nat_label = None
         for nat_e, label in nat_lines.items():
@@ -403,6 +577,8 @@ def identify_unassigned_peaks(
             peak = dict(peak)
             peak["natural_background"] = nat_label
             peak["candidates"] = []
+            if xray_candidates:
+                peak["xray_candidates"] = xray_candidates
             enriched.append(peak)
             continue
 
@@ -459,6 +635,8 @@ def identify_unassigned_peaks(
         candidates.sort(key=lambda c: (-c["score"], -c["probability"]))
         peak = dict(peak)
         peak["candidates"] = candidates[:max_candidates]
+        if xray_candidates:
+            peak["xray_candidates"] = xray_candidates
         enriched.append(peak)
 
     return enriched
@@ -472,6 +650,7 @@ def fit_peaks(
     energy_cal,
     bkg_vals=None,
     sigma_keV=None,
+    yerr=None,
 ):
     """Fit all expected peaks in the spectrum.
 
@@ -533,6 +712,7 @@ def fit_peaks(
             ep_energy,
             sigma_keV,
             bkg_est,
+            yerr=yerr,
         )
 
         if result is not None:
@@ -774,6 +954,15 @@ def analyse_measurement(
     else:
         net_counts = sig_counts
 
+    # Statistical uncertainty of the net counts per channel. For a background
+    # subtracted spectrum sigma^2 = N_sig + scale * N_bg_scaled (both Poisson),
+    # otherwise sigma^2 = N_sig.
+    if background_path is not None:
+        _var_net = sig_counts.astype(float) + bg_scaled.astype(float) * float(scale)
+    else:
+        _var_net = sig_counts.astype(float)
+    net_counts_err = np.sqrt(np.maximum(_var_net, 1.0))
+
     # Interpolate background - use corrected energy calibration if offset is applied
     if calibration_offset != 0 or calibration_slope != 0:
         corrected_energy_cal = lambda ch: energy_cal(ch) * (1 + calibration_slope) + calibration_offset
@@ -793,7 +982,8 @@ def analyse_measurement(
     )
     expected_peaks = collect_expected_peaks(active_isotopes)
     found_peaks = fit_peaks(
-        sig_energies, net_counts, expected_peaks, cal_coeffs, energy_cal, bkg_vals
+        sig_energies, net_counts, expected_peaks, cal_coeffs, energy_cal, bkg_vals,
+        yerr=net_counts_err,
     )
 
     # Hide residual background peaks: background line within the resolution and
@@ -842,6 +1032,7 @@ def analyse_measurement(
                 cal_coeffs,
                 energy_cal,
                 bkg_vals,
+                yerr=net_counts_err,
             )
             found_peaks, hidden_peaks = filter_background_dominated_peaks(
                 found_peaks, sig_energies, sig_counts, bg_scaled
@@ -875,6 +1066,104 @@ def analyse_measurement(
             counts=net_counts,
             energies=sig_energies,
         )
+
+        # Failed peak fits that coincide with X-ray fluorescence lines (e.g.
+        # Pb/Bi K-alpha from shielding) are not trustworthy isotope lines.
+        # Move them to the unassigned significant peaks list with their X-ray
+        # identification instead of showing them as isotope peaks.
+        sig_arr = np.asarray(sig_counts, dtype=float)
+        bg_arr = (
+            np.asarray(bg_scaled, dtype=float)
+            if bg_scaled is not None
+            else np.zeros_like(sig_arr)
+        )
+        E_arr = np.asarray(sig_energies, dtype=float)
+        tol_min = cfg.get("auto_identify", {}).get("match_tolerance_keV", 0.8)
+        tol_frac = cfg.get("auto_identify", {}).get("match_tolerance_frac", 0.0008)
+
+        def _xray_line_present(le):
+            tol = max(tol_min, tol_frac * float(le))
+            for pk in found_peaks.values():
+                if abs(float(pk["peak_fit"]["popt"][0]) - le) <= tol:
+                    return True
+            for u in unassigned_peaks:
+                if abs(float(u["energy"]) - le) <= tol:
+                    return True
+            m = np.abs(E_arr - le) <= tol
+            if not np.any(m):
+                return False
+            s_sum = float(sig_arr[m].sum())
+            b_sum = float(bg_arr[m].sum())
+            excess = s_sum - b_sum
+            err = np.sqrt(max(s_sum + b_sum, 1.0))
+            return excess > 3.0 * err and excess > 0.0
+
+        for name, act_info in list(activities.items()):
+            q = act_info.get("quality", {})
+            if q.get("pass", False):
+                continue
+            mu = float(act_info.get("energy", 0.0))
+            xray = identify_xray_fluorescence(
+                mu,
+                line_present=lambda le: _xray_line_present(le),
+            )
+            # Only demote if at least no conflicting strong gamma corroboration?
+            # Here: any X-ray match of a failed fit is reported as unassigned.
+            if not xray:
+                continue
+            pk = found_peaks.pop(name, None)
+            activities.pop(name, None)
+            dose_rates.pop(name, None)
+            if any(abs(float(u.get("energy", 0.0)) - mu) < 0.5 for u in unassigned_peaks):
+                continue
+            sigma_val = (
+                abs(float(pk["peak_fit"]["popt"][1]))
+                if pk is not None
+                else float(act_info.get("sigma", 0.3))
+            )
+            height_val = (
+                float(pk["peak_fit"]["popt"][-1])
+                if pk is not None
+                else 0.0
+            )
+            energy_val = round(mu, 2)
+            bkg_popt = (
+                pk.get("background", {}).get("popt", [0.0, 0.0])
+                if pk is not None
+                else [0.0, 0.0]
+            )
+            bkg_slope = float(bkg_popt[0])
+            bkg_level = float(bkg_slope * energy_val + bkg_popt[1])
+            int_lims = (
+                pk.get("peak_fit", {}).get(
+                    "int_lims", (mu - 3 * sigma_val, mu + 3 * sigma_val)
+                )
+                if pk is not None
+                else (mu - 3 * sigma_val, mu + 3 * sigma_val)
+            )
+            chi2_val = float(
+                act_info.get(
+                    "chi2_red",
+                    (pk or {}).get("peak_fit", {}).get("chi2_red", 0.0),
+                )
+            )
+            unassigned_peaks.append(
+                {
+                    "energy": energy_val,
+                    "sigma": round(sigma_val, 3),
+                    "height": round(height_val, 1),
+                    "net_area": round(float(act_info.get("net_area", 0.0)), 1),
+                    "net_area_err": round(float(act_info.get("net_area_err", 0.0)), 1),
+                    "significance": round(float(act_info.get("significance", 0.0)), 1),
+                    "sigma_at_bound": bool(act_info.get("sigma_at_bound", False)),
+                    "chi2_red": round(chi2_val, 2),
+                    "int_lims": [round(float(int_lims[0]), 2), round(float(int_lims[1]), 2)],
+                    "bkg_slope": round(bkg_slope, 8),
+                    "bkg_level": round(bkg_level, 3),
+                    "xray_candidates": xray,
+                    "candidates": [],
+                }
+            )
 
     # Per-isotope activity summary and regulatory check (needed for the HTML report)
     regulatory_backend = cfg.get("regulatory", {}).get("backend", "strlschv_de")

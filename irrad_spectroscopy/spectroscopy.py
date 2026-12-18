@@ -1028,21 +1028,30 @@ def subtract_background(sig_counts, bg_counts, sig_live, bg_live):
     return np.round(net).astype(int), scale
 
 
-def fit_peak(x, y, mu_est, sigma_est, bkg_est):
-    """Fit a single Gaussian peak with optional local linear background.
+def fit_peak(x, y, mu_est, sigma_est, bkg_est, yerr=None):
+    """Fit a single Gaussian peak plus a local linear background.
+
+    The model ``gauss + linear`` is fitted simultaneously to the data with
+    inverse-variance weights, so the local background is constrained by the
+    full (wide) fit window on both sides of the peak instead of a handful of
+    edge channels. The fit window is chosen from the initial width estimate
+    and then adapted to the fitted width.
 
     Parameters
     ----------
     x : ndarray
         Energy values (keV)
     y : ndarray
-        Count values
+        Count values (net counts)
     mu_est : float
         Estimated peak position (keV)
     sigma_est : float
         Estimated peak width (keV)
     bkg_est : float
         Estimated background level at peak position
+    yerr : ndarray, optional
+        Standard deviation of ``y`` per channel (statistical error). If not
+        given, ``sqrt(max(y, 1))`` is used as a Poisson-like estimate.
 
     Returns
     -------
@@ -1054,70 +1063,140 @@ def fit_peak(x, y, mu_est, sigma_est, bkg_est):
 
     fit_cfg = get_config().get("fitting", {})
     fit_half_sigma = fit_cfg.get("fit_half_sigma", 8.0)
-    fit_half_min = fit_cfg.get("fit_half_min_keV", 5.0)
+    fit_half_min = fit_cfg.get("fit_half_min_keV", 10.0)
+    fit_half_max = fit_cfg.get("fit_half_max_keV", 50.0)
     mu_tol = fit_cfg.get("mu_tolerance_keV", 3.0)
     sigma_lo, sigma_hi = fit_cfg.get("sigma_bounds_keV", [0.3, 2.5])
-    fit_half = max(fit_half_sigma * abs(sigma_est), fit_half_min)
+
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if yerr is not None:
+        yerr = np.asarray(yerr, dtype=float)
+    if len(x) != len(y) or len(x) < 5:
+        return None
     step = x[1] - x[0] if len(x) > 1 else 1.0
-    low = max(int((mu_est - fit_half - x[0]) / step), 0)
-    high = min(int((mu_est + fit_half - x[0]) / step) + 1, len(x))
-    if high - low < 5:
+    if step == 0:
         return None
-    x_fit = x[low:high]
-    y_fit = y[low:high]
-    try:
-        h_est = max(y_fit.max() - bkg_est, 1)
-        popt, pcov = curve_fit(
-            gauss,
-            x_fit,
-            y_fit,
-            p0=(mu_est, sigma_est, h_est),
-            bounds=(
-                [mu_est - mu_tol, sigma_lo, 0],
-                [mu_est + mu_tol, sigma_hi, h_est * 100],
-            ),
-            sigma=np.sqrt(np.maximum(y_fit, 1)),
-            absolute_sigma=True,
-            maxfev=5000,
-        )
-        perr = np.sqrt(np.diag(pcov))
 
-        # Reduced chi-squared
-        y_model = gauss(x_fit, *popt)
-        residuals = y_fit - y_model
-        weights = np.maximum(y_fit, 1)
-        chi2 = np.sum(residuals**2 / weights)
-        ndf = max(len(x_fit) - 3, 1)
-        chi2_red = chi2 / ndf
+    def _window(half):
+        low = max(int(np.floor((mu_est - half - x[0]) / step)), 0)
+        high = min(int(np.ceil((mu_est + half - x[0]) / step)) + 1, len(x))
+        return low, high
 
-        # Check if sigma hit the bounds
-        sigma_at_bound = (popt[1] <= sigma_lo + 0.01) or (popt[1] >= sigma_hi - 0.01)
+    # Model: Gaussian + linear background parameterised relative to mu_est so
+    # the slope and the background level at the peak are weakly correlated.
+    def _model(xv, mu, sigma, h, slope, level):
+        return gauss(xv, mu, sigma, h) + slope * (xv - mu_est) + level
 
-        bkg_mask = (x_fit < popt[0] - 2 * abs(popt[1])) | (
-            x_fit > popt[0] + 2 * abs(popt[1])
-        )
-        if bkg_mask.sum() >= 2:
-            try:
-                bkg_popt, _ = curve_fit(
-                    lin, x_fit[bkg_mask], y_fit[bkg_mask], p0=[0, bkg_est], maxfev=1000
-                )
-                bkg_type = "local"
-            except Exception:
-                bkg_popt = [0, bkg_est]
-                bkg_type = "global"
+    sigma0 = float(np.clip(abs(sigma_est), sigma_lo + 1e-3, max(sigma_hi - 1e-3, sigma_lo + 2e-3)))
+    mu0 = float(np.clip(mu_est, mu_est - mu_tol + 1e-6, mu_est + mu_tol - 1e-6))
+
+    half = min(max(fit_half_sigma * abs(sigma_est), fit_half_min), fit_half_max)
+    best = None
+    p0_prev = None
+    fits = []
+    for iteration in range(2):
+        low, high = _window(half)
+        if high - low < 5:
+            return None
+        x_fit = x[low:high]
+        y_fit = y[low:high]
+        if yerr is not None:
+            err_fit = yerr[low:high]
         else:
-            bkg_popt = [0, bkg_est]
-            bkg_type = "global"
+            err_fit = np.sqrt(np.maximum(y_fit, 1.0))
+        err_fit = np.maximum(err_fit, 1e-6)
+        if not np.all(np.isfinite(err_fit)):
+            err_fit = np.where(np.isfinite(err_fit), err_fit, 1.0)
 
-        return {
-            "popt": tuple(popt),
-            "perr": tuple(perr),
-            "int_lims": (float(x_fit[0]), float(x_fit[-1])),
-            "background": {"type": bkg_type, "popt": tuple(bkg_popt)},
-            "chi2_red": float(chi2_red),
-            "sigma_at_bound": bool(sigma_at_bound),
-            "sigma_lo": float(sigma_lo),
-            "sigma_hi": float(sigma_hi),
-        }
-    except Exception:
+        if p0_prev is not None:
+            p0 = p0_prev
+        else:
+            level0 = max(float(bkg_est), float(np.percentile(y_fit, 20)), 0.0)
+            h_est = max(float(y_fit.max()) - level0, 1.0)
+            p0 = (mu0, sigma0, h_est, 0.0, level0)
+
+        h_upper = max(p0[2] * 100.0, 100.0)
+        try:
+            popt_full, pcov = curve_fit(
+                _model,
+                x_fit,
+                y_fit,
+                p0=p0,
+                bounds=(
+                    [mu_est - mu_tol, sigma_lo, 0.0, -np.inf, 0.0],
+                    [mu_est + mu_tol, sigma_hi, h_upper, np.inf, np.inf],
+                ),
+                sigma=err_fit,
+                absolute_sigma=True,
+                maxfev=10000,
+            )
+        except Exception:
+            if best is not None:
+                break
+            return None
+
+        best = (x_fit, y_fit, err_fit, popt_full, pcov)
+        # Adapt the window to the fitted width and refit once if it changed.
+        if iteration == 0:
+            new_half = min(
+                max(fit_half_sigma * abs(popt_full[1]), fit_half_min),
+                fit_half_max,
+            )
+            if abs(new_half - half) > 0.1 * half:
+                half = new_half
+                p0_prev = popt_full
+                continue
+        break
+
+    if best is None:
         return None
+    x_fit, y_fit, err_fit, popt_full, pcov = best
+
+    popt = popt_full[:3]
+    perr_full = np.sqrt(np.abs(np.diag(pcov)))
+    perr = perr_full[:3]
+    mu_fit, sigma_fit, h_fit = popt
+    slope_fit, level_fit = popt_full[3], popt_full[4]
+
+    # Reduced chi-squared using the statistical uncertainties of the data.
+    y_model = _model(x_fit, *popt_full)
+    residuals = y_fit - y_model
+    chi2 = np.sum((residuals / err_fit) ** 2)
+    ndf = max(len(x_fit) - 5, 1)
+    chi2_red = chi2 / ndf
+
+    # Check if sigma hit the bounds
+    sigma_at_bound = (popt[1] <= sigma_lo + 0.01) or (popt[1] >= sigma_hi - 0.01)
+
+    # Convert background back to the standard lin(x, a, b) = a*x + b form.
+    bkg_popt = (
+        float(slope_fit),
+        float(level_fit - slope_fit * mu_est),
+    )
+    var_slope = pcov[3, 3]
+    var_level = pcov[4, 4]
+    cov_slope_level = pcov[3, 4]
+    var_intercept = max(
+        var_level + (mu_est ** 2) * var_slope - 2.0 * mu_est * cov_slope_level,
+        0.0,
+    )
+    bkg_perr = (float(np.sqrt(var_slope)), float(np.sqrt(var_intercept)))
+
+    return {
+        "popt": tuple(float(v) for v in popt),
+        "perr": tuple(float(v) for v in perr),
+        "int_lims": (
+            float(mu_fit - 3.0 * abs(sigma_fit)),
+            float(mu_fit + 3.0 * abs(sigma_fit)),
+        ),
+        "background": {
+            "type": "local",
+            "popt": bkg_popt,
+            "perr": bkg_perr,
+        },
+        "chi2_red": float(chi2_red),
+        "sigma_at_bound": bool(sigma_at_bound),
+        "sigma_lo": float(sigma_lo),
+        "sigma_hi": float(sigma_hi),
+    }

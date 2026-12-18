@@ -19,6 +19,21 @@ def _plotly_script_tag():
     return f'<script src="{setting or "https://cdn.plot.ly/plotly-2.35.0.min.js"}"></script>'
 
 
+def _compact_number_list(values, decimals=3):
+    """Return a compact JSON-friendly list: ints when integral, else rounded."""
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        return []
+    if np.all(np.isfinite(arr)) and np.all(np.abs(arr - np.round(arr)) < 1e-6):
+        return np.round(arr).astype(int).tolist()
+    finite = np.where(np.isfinite(arr), arr, 0.0)
+    return np.round(finite, decimals).tolist()
+
+
+def _compact_energy_list(values):
+    return _compact_number_list(values, decimals=3)
+
+
 def generate_peak_report(
     found_peaks,
     activities,
@@ -67,19 +82,22 @@ def generate_peak_report(
         int_lims = pk["peak_fit"]["int_lims"]
         bkg_popt = pk.get("background", {}).get("popt", [0, 0])
 
-        # Spectrum data around the peak
+        # Spectrum data around the peak: reference a slice of the overview
+        # arrays instead of duplicating x/y for every peak in the HTML.
         pad = max(5 * abs(sigma), 20)
         mask = (energies >= int_lims[0] - pad) & (energies <= int_lims[1] + pad)
-        x_spec = energies[mask].tolist()
-        y_spec = counts[mask].tolist()
+        _idx = np.flatnonzero(mask)
+        spec_start = int(_idx[0]) if _idx.size else 0
+        spec_end = int(_idx[-1]) + 1 if _idx.size else 0
 
-        # Fitted Gaussian
+        # Fit polygons are reconstructed in the browser from the Gaussian
+        # parameters and the linear background parameters.
         x_fit = np.linspace(int_lims[0] - pad, int_lims[1] + pad, 200)
-        y_fit = (height * np.exp(-0.5 * ((x_fit - mu) / sigma) ** 2)).tolist()
-
-        # Background line
-        y_bkg = (bkg_popt[0] * x_fit + bkg_popt[1]).tolist()
-        x_fit = x_fit.tolist()
+        xfit_lo = float(x_fit[0])
+        xfit_hi = float(x_fit[-1])
+        energy_val = round(mu, 2)
+        bkg_slope = float(bkg_popt[0])
+        bkg_level = float(bkg_slope * energy_val + bkg_popt[1])
 
         # Sideband regions for background estimation
         side_left = (mu - 6 * abs(sigma), mu - 3 * abs(sigma))
@@ -108,26 +126,27 @@ def generate_peak_report(
             "int_lims": [round(int_lims[0], 2), round(int_lims[1], 2)],
             "side_left": [round(side_left[0], 2), round(side_left[1], 2)],
             "side_right": [round(side_right[0], 2), round(side_right[1], 2)],
-            "x_spec": x_spec,
-            "y_spec": y_spec,
-            "x_fit": x_fit,
-            "y_fit": y_fit,
-            "y_bkg": y_bkg,
+            "spec_start": spec_start,
+            "spec_end": spec_end,
+            "xfit_lo": round(xfit_lo, 4),
+            "xfit_hi": round(xfit_hi, 4),
+            "bkg_slope": round(bkg_slope, 8),
+            "bkg_level": round(bkg_level, 3),
         })
 
     # Full spectrum data for overview
     overview = {
-        "x": energies.tolist(),
-        "y": counts.tolist(),
+        "x": _compact_energy_list(energies),
+        "y": _compact_number_list(counts, decimals=2),
     }
 
     # Combined signal+background data
     combined = None
     if sig_counts is not None and bg_scaled is not None:
         combined = {
-            "x": energies.tolist(),
-            "sig": sig_counts.tolist(),
-            "bg": bg_scaled.tolist(),
+            "x": _compact_energy_list(energies),
+            "sig": _compact_number_list(sig_counts, decimals=2),
+            "bg": _compact_number_list(bg_scaled, decimals=2),
         }
 
     html = _build_html(
@@ -140,11 +159,12 @@ def generate_peak_report(
 
 def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, summary=None):
     plotly_script_tag = _plotly_script_tag()
-    peaks_json = json.dumps(peaks_data)
-    overview_json = json.dumps(overview)
-    combined_json = json.dumps(combined) if combined else "null"
-    unassigned_json = json.dumps(unassigned_peaks or [])
-    summary_json = json.dumps(summary or {})
+    _dumps = lambda obj: json.dumps(obj, separators=(",", ":"))
+    peaks_json = _dumps(peaks_data)
+    overview_json = _dumps(overview)
+    combined_json = _dumps(combined) if combined else "null"
+    unassigned_json = _dumps(unassigned_peaks or [])
+    summary_json = _dumps(summary or {})
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -254,8 +274,12 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
                  background: var(--bg-secondary); border-bottom: 1px solid var(--border); font-size: 0.85em; }}
   .toggle-bar label {{ color: var(--text-secondary); cursor: pointer; display: flex; align-items: center; gap: 4px; }}
   .toggle-bar input[type=checkbox] {{ accent-color: var(--text-accent); }}
+  .header-actions {{ margin-left: auto; display: flex; gap: 8px; align-items: center; }}
+  .rebin-control {{ display: flex; align-items: center; gap: 4px; font-size: 0.85em; color: var(--text-secondary); }}
+  .rebin-control input {{ width: 52px; background: var(--bg-tertiary); color: var(--text-primary);
+                         border: 1px solid var(--border); border-radius: 4px; padding: 5px 6px; font-size: 0.9em; }}
   .theme-toggle {{ background: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border);
-                   padding: 6px 14px; border-radius: 4px; cursor: pointer; font-size: 0.85em; margin-left: auto; }}
+                   padding: 6px 14px; border-radius: 4px; cursor: pointer; font-size: 0.85em; }}
   .theme-toggle:hover {{ background: var(--bg-hover); }}
   .unassigned-panel {{ border-top: 2px solid var(--border); margin-top: 12px; }}
   .unassigned-panel h3 {{ font-size: 0.85em; color: var(--text-accent); padding: 8px 8px 4px; }}
@@ -283,7 +307,13 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
     <h1>{title}</h1>
     <div class="subtitle" id="subtitle"></div>
   </div>
-  <button class="theme-toggle" onclick="toggleTheme()">Light / Dark</button>
+  <div class="header-actions">
+    <label class="rebin-control" title="Sum adjacent channels into bins of this width (Overview and Signal + Background views)">
+      Rebin <input type="number" id="rebinFactor" min="1" max="64" step="1" value="1" onchange="setRebin()">
+    </label>
+    <button class="theme-toggle" id="scaleToggle" onclick="toggleScale()">Y: Log</button>
+    <button class="theme-toggle" onclick="toggleTheme()">Light / Dark</button>
+  </div>
 </div>
 <div class="tabs">
   <div class="tab active" data-view="overview" onclick="switchView('overview')">Overview (Net)</div>
@@ -363,6 +393,8 @@ const COMBINED = {combined_json};
 const UNASSIGNED = {unassigned_json};
 const REPORT = {summary_json};
 let currentIdx = 0;
+let currentMode = 'peak';
+let currentUnassignedIdx = 0;
 let sortCol = 'energy';
 let sortAsc = true;
 let overviewDrawn = false;
@@ -370,6 +402,8 @@ let combinedDrawn = false;
 let isDark = true;
 let showAllOverviewPeaks = false;
 let showAllCombinedPeaks = false;
+let yScale = 'log';
+let rebinFactor = 1;
 
 function toggleTheme() {{
   isDark = !isDark;
@@ -386,8 +420,66 @@ function toggleTheme() {{
     combinedDrawn = false;
     drawCombined();
   }} else if (activeView === 'peaks') {{
+    _redrawPeaksView();
+  }}
+}}
+
+function toggleScale() {{
+  yScale = yScale === 'log' ? 'linear' : 'log';
+  document.getElementById('scaleToggle').textContent =
+    'Y: ' + (yScale === 'log' ? 'Log' : 'Linear');
+  const activeView = document.querySelector('.tab.active').dataset.view;
+  if (activeView === 'overview') {{
+    drawOverviewFiltered(document.getElementById('showFailed').checked);
+  }} else if (activeView === 'combined') {{
+    drawCombined();
+  }} else if (activeView === 'peaks') {{
+    _redrawPeaksView();
+  }}
+}}
+
+function _redrawPeaksView() {{
+  if (currentMode === 'unassigned' && UNASSIGNED.length) {{
+    previewUnassigned(currentUnassignedIdx);
+  }} else {{
     selectPeak(currentIdx);
   }}
+}}
+
+function setRebin() {{
+  let v = parseInt(document.getElementById('rebinFactor').value, 10);
+  if (!isFinite(v) || v < 1) v = 1;
+  if (v > 64) v = 64;
+  document.getElementById('rebinFactor').value = v;
+  rebinFactor = v;
+  const activeView = document.querySelector('.tab.active').dataset.view;
+  if (activeView === 'overview') {{
+    drawOverviewFiltered(document.getElementById('showFailed').checked);
+  }} else if (activeView === 'combined') {{
+    drawCombined();
+  }} else if (activeView === 'peaks') {{
+    _redrawPeaksView();
+  }}
+}}
+
+// Sum adjacent channels into bins of `factor` channels. Returns bin-centre
+// energies and one summed array per input array.
+function rebinData(xs, ysList, factor) {{
+  if (factor <= 1) return {{ x: xs, ys: ysList }};
+  const n = xs.length;
+  const rx = [], rys = ysList.map(() => []);
+  for (let i = 0; i < n; i += factor) {{
+    const end = Math.min(i + factor, n);
+    let sx = 0;
+    for (let j = i; j < end; j++) sx += xs[j];
+    rx.push(sx / (end - i));
+    ysList.forEach((ys, k) => {{
+      let s = 0;
+      for (let j = i; j < end; j++) s += ys[j];
+      rys[k].push(s);
+    }});
+  }}
+  return {{ x: rx, ys: rys }};
 }}
 
 function getPlotColors() {{
@@ -432,27 +524,53 @@ function switchView(view) {{
   }}
 }}
 
+function ensurePeakArrays(p) {{
+  if (p.x_fit) return p;
+  const mu = p.energy;
+  const sig = Math.abs(p.sigma) || 1e-6;
+  const h = p.height || 0;
+  const x0 = p.xfit_lo != null ? p.xfit_lo : (p.int_lims[0] - Math.max(5 * sig, 20));
+  const x1 = p.xfit_hi != null ? p.xfit_hi : (p.int_lims[1] + Math.max(5 * sig, 20));
+  const n = 200;
+  const xs = new Array(n);
+  for (let i = 0; i < n; i++) xs[i] = x0 + (x1 - x0) * i / (n - 1);
+  p.x_fit = xs;
+  p.y_fit = xs.map(x => h * Math.exp(-0.5 * Math.pow((x - mu) / sig, 2)));
+  const slope = p.bkg_slope || 0;
+  const level = p.bkg_level || 0;
+  p.y_bkg = xs.map(x => level + slope * (x - mu));
+  const s0 = p.spec_start != null ? p.spec_start : 0;
+  const s1 = p.spec_end != null ? p.spec_end : 0;
+  p.x_spec = OVERVIEW.x.slice(s0, s1);
+  p.y_spec = OVERVIEW.y.slice(s0, s1);
+  return p;
+}}
+
 function drawOverview() {{
   drawOverviewFiltered(true);
 }}
 
 function drawOverviewFiltered(showFailed) {{
   const c = getPlotColors();
-  // Filter to positive counts for log scale
+  const isLog = yScale === 'log';
+  const rb = rebinData(OVERVIEW.x, [OVERVIEW.y], rebinFactor);
+  const ovX = rb.x, ovY = rb.ys[0];
+  // Filter to positive counts for log scale; keep everything for linear
   const posIdx = [];
-  for (let i = 0; i < OVERVIEW.y.length; i++) {{
-    if (OVERVIEW.y[i] > 0) posIdx.push(i);
+  for (let i = 0; i < ovY.length; i++) {{
+    if (!isLog || ovY[i] > 0) posIdx.push(i);
   }}
-  const xPos = posIdx.map(i => OVERVIEW.x[i]);
-  const yPos = posIdx.map(i => OVERVIEW.y[i]);
+  const xPos = posIdx.map(i => ovX[i]);
+  const yPos = posIdx.map(i => ovY[i]);
 
   const yMax = Math.max(...yPos);
   const yMin = Math.min(...yPos);
 
   const dataTrace = {{
     x: xPos, y: yPos,
-    mode: 'markers', name: 'Net counts',
-    marker: {{ color: c.signal, size: 2 }},
+    mode: 'lines', name: 'Net counts',
+    line: {{ color: c.signal, width: 1, shape: 'hvh' }},
+    hovertemplate: 'Energy: %{{x:.2f}} keV<br>Counts: %{{y}}<extra></extra>',
   }};
 
   // Mark unassigned significant peaks in the overview
@@ -460,27 +578,34 @@ function drawOverviewFiltered(showFailed) {{
     x: UNASSIGNED.map(p => p.energy),
     y: UNASSIGNED.map(p => {{
       let best = 0, bestD = Infinity;
-      for (let i = 0; i < OVERVIEW.x.length; i++) {{
-        const d = Math.abs(OVERVIEW.x[i] - p.energy);
-        if (d < bestD) {{ bestD = d; best = OVERVIEW.y[i]; }}
+      for (let i = 0; i < ovX.length; i++) {{
+        const d = Math.abs(ovX[i] - p.energy);
+        if (d < bestD) {{ bestD = d; best = ovY[i]; }}
       }}
       return Math.max(best, 1);
     }}),
     mode: 'markers', name: 'Unassigned peaks',
     marker: {{ color: '#ff9800', size: 9, symbol: 'triangle-up', line: {{ color: '#fff', width: 0.5 }} }},
     text: UNASSIGNED.map(p => {{
-      if (p.natural_background) return `Unassigned ${{p.energy}} keV: natural ${{p.natural_background}}`;
+      const parts = [];
+      const xr = p.xray_candidates || [];
+      if (xr.length) parts.push('X-ray: ' + xr.slice(0, 3).map(x =>
+        `${{x.name}} (${{x.line_energy}} keV, ${{x.confidence}})`).join(', '));
+      if (p.natural_background) parts.push('natural background: ' + p.natural_background);
       const cs = (p.candidates || []).slice(0, 3).map(c => `${{c.isotope}} (${{c.line_energy}} keV, ${{c.confidence}})`).join(', ');
-      return `Unassigned ${{p.energy}} keV (${{p.significance}}σ): ${{cs || 'no match'}}`;
+      if (cs) parts.push(cs);
+      return `Unassigned ${{p.energy}} keV (${{p.significance}}σ): ${{parts.join(' | ') || 'no match'}}`;
     }}),
     hovertemplate: '%{{text}}<extra></extra>',
   }} : null;
 
-  // Fit traces: passed in green, failed in dim
+  // Fit traces: full model (Gauss + linear local background), like the individual peak view
+  // Passed in green, failed in dim
   const fitTraces = PEAKS.filter(p => showFailed || (p.quality && p.quality.pass)).map((p, i) => {{
     const passed = p.quality && p.quality.pass;
+    const yTotal = p.y_fit.map((v, j) => (v + (p.y_bkg[j] || 0)) * rebinFactor);
     return {{
-      x: p.x_fit, y: p.y_fit.map(v => v + (p.y_bkg[Math.floor(p.y_bkg.length / 2)] || 0)),
+      x: p.x_fit, y: yTotal,
       mode: 'lines', name: p.name + (passed ? '' : ' [FAIL]') + ' (' + p.energy.toFixed(1) + ' keV)',
       line: {{ color: passed ? c.fit : c.fail, width: passed ? 1.5 : 1, dash: passed ? 'solid' : 'dot' }},
       visible: showAllOverviewPeaks ? true : 'legendonly',
@@ -490,7 +615,7 @@ function drawOverviewFiltered(showFailed) {{
   // Annotations: only for passed peaks (or all if showFailed)
   const visiblePeaks = PEAKS.filter(p => showFailed || (p.quality && p.quality.pass));
   const annotations = visiblePeaks.map(p => ({{
-    x: p.energy, y: p.height + (p.y_bkg[Math.floor(p.y_bkg.length / 2)] || 0),
+    x: p.energy, y: (p.height + (p.y_bkg[Math.floor(p.y_bkg.length / 2)] || 0)) * rebinFactor,
     text: p.name.replace('_', '-') + ((p.quality && !p.quality.pass) ? ' [FAIL]' : ''),
     showarrow: true, arrowhead: 2, arrowsize: 0.8, arrowwidth: 1,
     ax: 0, ay: -30 - Math.random() * 20,
@@ -510,8 +635,11 @@ function drawOverviewFiltered(showFailed) {{
     paper_bgcolor: c.bg, plot_bgcolor: c.bg,
     font: {{ color: c.text }},
     xaxis: {{ title: 'Energy (keV)', gridcolor: c.grid, zeroline: false }},
-    yaxis: {{ title: 'Counts', gridcolor: c.grid, zeroline: false, type: 'log',
-              range: [Math.log10(Math.max(1, yMin * 0.5)), Math.log10(yMax * 3)] }},
+    yaxis: {{ title: rebinFactor > 1 ? `Counts / bin (${{rebinFactor}} ch)` : 'Counts',
+              gridcolor: c.grid, zeroline: false, type: yScale,
+              range: isLog
+                ? [Math.log10(Math.max(1, yMin * 0.5)), Math.log10(yMax * 3)]
+                : [Math.min(0, yMin * 1.1), yMax * 1.1] }},
     title: {{ text: 'Spectrum Overview — click legend to show/hide fits', font: {{ size: 14, color: c.accent }} }},
     shapes: shapes,
     annotations: annotations,
@@ -526,30 +654,35 @@ function drawOverviewFiltered(showFailed) {{
 function drawCombined() {{
   if (!COMBINED) return;
   const c = getPlotColors();
+  const isLog = yScale === 'log';
+  const rb = rebinData(COMBINED.x, [COMBINED.sig, COMBINED.bg], rebinFactor);
+  const cbX = rb.x, cbSig = rb.ys[0], cbBg = rb.ys[1];
 
-  // Filter to positive counts for log scale
+  // Filter to positive counts for log scale; keep everything for linear
   const posIdx = [];
-  for (let i = 0; i < COMBINED.sig.length; i++) {{
-    if (COMBINED.sig[i] > 0 || COMBINED.bg[i] > 0) posIdx.push(i);
+  for (let i = 0; i < cbSig.length; i++) {{
+    if (!isLog || cbSig[i] > 0 || cbBg[i] > 0) posIdx.push(i);
   }}
-  const xPos = posIdx.map(i => COMBINED.x[i]);
-  const sigPos = posIdx.map(i => COMBINED.sig[i]);
-  const bgPos = posIdx.map(i => COMBINED.bg[i]);
+  const xPos = posIdx.map(i => cbX[i]);
+  const sigPos = posIdx.map(i => cbSig[i]);
+  const bgPos = posIdx.map(i => cbBg[i]);
 
-  const allVals = [...sigPos, ...bgPos].filter(v => v > 0);
+  const allVals = isLog ? [...sigPos, ...bgPos].filter(v => v > 0) : [...sigPos, ...bgPos];
   const yMax = Math.max(...allVals);
   const yMin = Math.min(...allVals);
 
   const sigTrace = {{
     x: xPos, y: sigPos,
-    mode: 'markers', name: 'Signal',
-    marker: {{ color: c.signal, size: 2 }},
+    mode: 'lines', name: 'Signal',
+    line: {{ color: c.signal, width: 1, shape: 'hvh' }},
+    hovertemplate: 'Energy: %{{x:.2f}} keV<br>Signal: %{{y}}<extra></extra>',
   }};
 
   const bgTrace = {{
     x: xPos, y: bgPos,
-    mode: 'markers', name: 'Background (scaled)',
-    marker: {{ color: '#ff9800', size: 2 }},
+    mode: 'lines', name: 'Background (scaled)',
+    line: {{ color: '#ff9800', width: 1, shape: 'hvh' }},
+    hovertemplate: 'Energy: %{{x:.2f}} keV<br>Background: %{{y}}<extra></extra>',
   }};
 
   // Fit traces: shifted up by background level, passed in green, failed in dim
@@ -568,8 +701,11 @@ function drawCombined() {{
     const avgBkg = (sideLeftVals.length && sideRightVals.length)
       ? (sideLeftVals.reduce((a,b)=>a+b,0)/sideLeftVals.length + sideRightVals.reduce((a,b)=>a+b,0)/sideRightVals.length) / 2
       : 0;
+    // Full model: Gauss + linear local background, offset so the background
+    // baseline matches the raw signal level (avgBkg from raw signal sidebands).
+    const bkgMid = p.y_bkg[Math.floor(p.y_bkg.length / 2)] || 0;
     return {{
-      x: p.x_fit, y: p.y_fit.map(v => v + avgBkg),
+      x: p.x_fit, y: p.y_fit.map((v, j) => (v + (p.y_bkg[j] || 0) + (avgBkg - bkgMid)) * rebinFactor),
       mode: 'lines', name: p.name + ' (' + p.energy.toFixed(1) + ' keV)',
       line: {{ color: c.fit, width: 1.5 }},
       visible: showAllCombinedPeaks ? true : 'legendonly',
@@ -588,7 +724,7 @@ function drawCombined() {{
       ? (sideLeftVals.reduce((a,b)=>a+b,0)/sideLeftVals.length + sideRightVals.reduce((a,b)=>a+b,0)/sideRightVals.length) / 2
       : 0;
     return {{
-      x: p.energy, y: p.height + avgBkg,
+      x: p.energy, y: (p.height + avgBkg) * rebinFactor,
       text: p.name.replace('_', '-') + ' ' + p.energy.toFixed(1),
       showarrow: true, arrowhead: 2, arrowsize: 0.8, arrowwidth: 1,
       ax: 0, ay: -30 - Math.random() * 20,
@@ -607,8 +743,11 @@ function drawCombined() {{
     paper_bgcolor: c.bg, plot_bgcolor: c.bg,
     font: {{ color: c.text }},
     xaxis: {{ title: 'Energy (keV)', gridcolor: c.grid, zeroline: false }},
-    yaxis: {{ title: 'Counts', gridcolor: c.grid, zeroline: false, type: 'log',
-              range: [Math.log10(Math.max(1, yMin * 0.5)), Math.log10(yMax * 3)] }},
+    yaxis: {{ title: rebinFactor > 1 ? `Counts / bin (${{rebinFactor}} ch)` : 'Counts',
+              gridcolor: c.grid, zeroline: false, type: yScale,
+              range: isLog
+                ? [Math.log10(Math.max(1, yMin * 0.5)), Math.log10(yMax * 3)]
+                : [Math.min(0, yMin * 1.1), yMax * 1.1] }},
     title: {{ text: 'Signal + Background (scaled) — fits offset by sideband average', font: {{ size: 14, color: c.accent }} }},
     shapes: shapes,
     annotations: annotations,
@@ -624,19 +763,33 @@ function renderUnassigned() {{
     tbody.innerHTML = '<tr><td colspan="3" style="color:var(--text-secondary)">None</td></tr>';
     return;
   }}
-  tbody.innerHTML = UNASSIGNED.map(p => {{
+  tbody.innerHTML = UNASSIGNED.map((p, i) => {{
     let candStr = '';
+    const xr = p.xray_candidates || [];
+    if (xr.length) {{
+      candStr += '<span style="color:var(--text-ok)">X-ray fluorescence: ' +
+        xr.slice(0, 3).map(x =>
+          `${{x.name}} (${{x.line_energy.toFixed(2)}} keV, ${{x.confidence}}` +
+          (x.n_corroborating ? `, ${{x.n_corroborating}}/${{x.n_expected}} co-lines` : '') +
+          ')').join('; ') + '</span>';
+    }}
     if (p.natural_background) {{
-      candStr = 'natural background: ' + p.natural_background;
+      candStr += (candStr ? '<br>' : '') + 'natural background: ' + p.natural_background;
     }} else {{
       const cs = p.candidates || [];
-      candStr = cs.length ? cs.slice(0, 3).map(c =>
-        `${{c.isotope}} @ ${{c.line_energy.toFixed(2)}} keV ` +
-        `(p=${{c.probability.toFixed(2)}}, ${{c.confidence}}, ` +
-        `${{c.n_corroborating}}/${{c.n_expected}} co-lines)`).join('<br>')
-        : 'no gamma-table match';
+      if (cs.length) {{
+        const gammaStr = cs.slice(0, 3).map(c =>
+          `${{c.isotope}} @ ${{c.line_energy.toFixed(2)}} keV ` +
+          `(p=${{c.probability.toFixed(2)}}, ${{c.confidence}}, ` +
+          `${{c.n_corroborating}}/${{c.n_expected}} co-lines)`).join('<br>');
+        candStr += (candStr ? '<br>' : '') + gammaStr;
+      }} else if (!candStr) {{
+        candStr = 'no gamma-table match';
+      }}
     }}
-    return `<tr><td>${{p.energy.toFixed(2)}}</td><td>${{p.significance.toFixed(1)}}σ</td><td>${{candStr}}</td></tr>`;
+    const active = (currentMode === 'unassigned' && currentUnassignedIdx === i) ? ' active' : '';
+    return `<tr class="clickable-row${{active}}" data-uidx="${{i}}" onclick="previewUnassigned(${{i}})" title="Click to preview this peak">
+      <td>${{p.energy.toFixed(2)}}</td><td>${{p.significance.toFixed(1)}}σ</td><td>${{candStr}}</td></tr>`;
   }}).join('');
 }}
 
@@ -785,14 +938,18 @@ function renderReport() {{
   if (UNASSIGNED.length) {{
     notes.push('Unassigned significant peaks:');
     for (const u of UNASSIGNED) {{
-      let cs;
-      if (u.natural_background) cs = 'natural background: ' + u.natural_background;
+      const parts = [];
+      const xr = u.xray_candidates || [];
+      if (xr.length) parts.push('X-ray: ' + xr.slice(0, 3).map(x =>
+        `${{x.name}} @ ${{x.line_energy.toFixed(2)}} keV (${{x.confidence}})`).join('; '));
+      if (u.natural_background) parts.push('natural background: ' + u.natural_background);
       else {{
         const cand = (u.candidates || []).slice(0, 3).map(c =>
           `${{c.isotope}} @ ${{c.line_energy.toFixed(2)}} keV (${{c.probability.toFixed(2)}}, ${{c.confidence}}, ${{c.n_corroborating}}/${{c.n_expected}} co-lines)`).join('; ');
-        cs = cand || 'no gamma-table match';
+        if (cand) parts.push(cand);
       }}
-      notes.push(`  E=${{u.energy.toFixed(2)}} keV  net=${{u.net_area.toFixed(1)}}  signif=${{u.significance.toFixed(1)}}σ → ${{cs}}`);
+      const cs = parts.join(' | ') || 'no gamma-table match';
+      notes.push(`  E=${{u.energy.toFixed(2)}} keV  net=${{u.net_area ? u.net_area.toFixed(1) : '—'}}  signif=${{u.significance.toFixed(1)}}σ → ${{cs}}`);
     }}
   }}
   if (notes.length) {{
@@ -803,6 +960,7 @@ function renderReport() {{
 }}
 
 function init() {{
+  PEAKS.forEach(ensurePeakArrays);
   const nPass = PEAKS.filter(p => p.quality && p.quality.pass).length;
   const nFail = PEAKS.length - nPass;
   const unassignedNote = UNASSIGNED.length ? ` | ${{UNASSIGNED.length}} unassigned peak(s)` : '';
@@ -888,21 +1046,76 @@ document.querySelectorAll('#summaryTable th').forEach(th => {{
   }});
 }});
 
+// Rebin a peak's data and its Gaussian + linear-background model together:
+// each bin's model value is the sum of the per-channel model values in that
+// bin, so the fit follows the rebinning even for narrow peaks.
+function _rebinPeakArrays(p, factor) {{
+  const xs = p.x_spec || [];
+  const ys = p.y_spec || [];
+  const mu = p.energy;
+  const sig = Math.abs(p.sigma) || 1e-6;
+  const h = p.height || 0;
+  const slope = p.bkg_slope || 0;
+  const level = p.bkg_level || 0;
+  const n = xs.length;
+  const rx = [], rSpec = [], rFit = [], rBkg = [], rTotal = [];
+  if (factor <= 1) {{
+    for (let j = 0; j < n; j++) {{
+      const x = xs[j];
+      const b = level + slope * (x - mu);
+      const g = h * Math.exp(-0.5 * Math.pow((x - mu) / sig, 2));
+      rx.push(x);
+      rSpec.push(ys[j]);
+      rFit.push(g);
+      rBkg.push(b);
+      rTotal.push(g + b);
+    }}
+    return {{ x: rx, spec: rSpec, fit: rFit, bkg: rBkg, total: rTotal }};
+  }}
+  for (let i = 0; i < n; i += factor) {{
+    const end = Math.min(i + factor, n);
+    let sx = 0, sy = 0, sg = 0, sb = 0;
+    for (let j = i; j < end; j++) {{
+      const x = xs[j];
+      sx += x;
+      sy += ys[j];
+      sb += level + slope * (x - mu);
+      sg += h * Math.exp(-0.5 * Math.pow((x - mu) / sig, 2));
+    }}
+    const cnt = end - i;
+    rx.push(sx / cnt);
+    rSpec.push(sy);
+    rFit.push(sg);
+    rBkg.push(sb);
+    rTotal.push(sg + sb);
+  }}
+  return {{ x: rx, spec: rSpec, fit: rFit, bkg: rBkg, total: rTotal }};
+}}
+
 function selectPeak(idx) {{
+  currentMode = 'peak';
   currentIdx = idx;
-  const p = PEAKS[idx];
+  const p = ensurePeakArrays(PEAKS[idx]);
   renderTable();
+  document.querySelectorAll('#unassignedBody tr').forEach(tr => tr.classList.remove('active'));
   const c = getPlotColors();
 
   const row = document.querySelector(`#tableBody tr[data-idx="${{idx}}"]`);
   if (row) row.scrollIntoView({{ block: 'nearest' }});
 
-  const yTop = Math.max(...p.y_spec) * 1.1;
-  const yBot = Math.min(0, Math.min(...p.y_spec) * 1.1);
-
-  // Full model of the background-subtracted spectrum: Gauss (signal) + linear residual background
-  const y_total = p.y_fit.map((v, i) => v + (p.y_bkg[i] || 0));
-  const yMax = Math.max(yTop, ...y_total);
+  const rb = _rebinPeakArrays(p, rebinFactor);
+  const bx = rb.x, bSpec = rb.spec, bFit = rb.fit, bBkg = rb.bkg, bTotal = rb.total;
+  const isLog = yScale === 'log';
+  const maxY = Math.max(1, ...bSpec, ...bTotal, ...bBkg);
+  const yTop = maxY * 1.1;
+  const yMax = Math.max(yTop, 0);
+  let yBot;
+  if (isLog) {{
+    const posVals = [...bSpec, ...bTotal].filter(v => v > 0);
+    yBot = posVals.length ? Math.max(1, Math.min(...posVals) * 0.5) : 1;
+  }} else {{
+    yBot = Math.min(0, Math.min(0, ...bSpec) * 1.1);
+  }}
 
   const traces = [
     {{
@@ -927,24 +1140,24 @@ function selectPeak(idx) {{
       name: 'Fit / integration range', hoverinfo: 'skip', showlegend: true,
     }},
     {{
-      x: p.x_fit, y: p.y_bkg,
+      x: bx, y: bBkg,
       mode: 'lines', name: 'Background (linear, from net counts)',
-      line: {{ color: c.lineBackground, width: 2, dash: 'dash' }},
+      line: {{ color: c.lineBackground, width: 2, dash: 'dash', shape: 'hvh' }},
     }},
     {{
-      x: p.x_fit, y: p.y_fit,
+      x: bx, y: bFit,
       mode: 'lines', name: 'Signal fit (Gauss only)',
-      line: {{ color: c.accent, width: 2 }},
+      line: {{ color: c.accent, width: 2, shape: 'hvh' }},
     }},
     {{
-      x: p.x_fit, y: y_total,
+      x: bx, y: bTotal,
       mode: 'lines', name: 'Signal + Background (fit + bkg)',
-      line: {{ color: c.text, width: 1, dash: 'dashdot' }},
+      line: {{ color: c.text, width: 1, dash: 'dashdot', shape: 'hvh' }},
     }},
     {{
-      x: p.x_spec, y: p.y_spec,
-      mode: 'markers', name: 'Signal − Background (data)',
-      marker: {{ color: c.signal, size: 4 }},
+      x: bx, y: bSpec,
+      mode: 'lines', name: 'Signal − Background (data)',
+      line: {{ color: c.signal, width: 1.5, shape: 'hvh' }},
     }},
   ];
 
@@ -953,7 +1166,8 @@ function selectPeak(idx) {{
     paper_bgcolor: c.bg, plot_bgcolor: c.bg,
     font: {{ color: c.text }},
     xaxis: {{ title: 'Energy (keV)', gridcolor: c.grid, zeroline: false }},
-    yaxis: {{ title: 'Counts', gridcolor: c.grid, zeroline: false }},
+    yaxis: {{ title: 'Counts', gridcolor: c.grid, zeroline: false, type: yScale,
+              range: isLog ? [Math.log10(yBot), Math.log10(Math.max(yMax, yBot * 10) * 1.1)] : undefined }},
     title: {{ text: `${{p.name}}  —  ${{p.energy}} keV`, font: {{ size: 14, color: c.accent }} }},
     legend: {{ x: 0.01, y: 0.99, bgcolor: c.legendBg, font: {{ size: 10 }} }},
     shapes: [{{
@@ -987,7 +1201,157 @@ function selectPeak(idx) {{
   document.getElementById('navCounter').textContent = `${{idx + 1}} / ${{PEAKS.length}}`;
 }}
 
+function _findRange(xs, lo, hi) {{
+  let a = 0, b = xs.length;
+  while (a < b) {{ const m = (a + b) >> 1; if (xs[m] < lo) a = m + 1; else b = m; }}
+  const start = a;
+  b = xs.length;
+  while (a < b) {{ const m = (a + b) >> 1; if (xs[m] <= hi) a = m + 1; else b = m; }}
+  return [start, a];
+}}
+
+function previewUnassigned(idx) {{
+  if (!UNASSIGNED.length) return;
+  currentMode = 'unassigned';
+  currentUnassignedIdx = idx;
+  switchView('peaks');
+  const p = UNASSIGNED[idx];
+  const c = getPlotColors();
+  const mu = p.energy;
+  const sigma = Math.abs(p.sigma || 0.65);
+  const int_lims = p.int_lims || [mu - 3 * sigma, mu + 3 * sigma];
+  const side_left = [mu - 6 * sigma, mu - 3 * sigma];
+  const side_right = [mu + 3 * sigma, mu + 6 * sigma];
+  const pad = Math.max(5 * sigma, 20);
+  const win_lo = int_lims[0] - pad;
+  const win_hi = int_lims[1] + pad;
+  const [s0, s1] = _findRange(OVERVIEW.x, win_lo, win_hi);
+  const xs = OVERVIEW.x.slice(s0, s1);
+  const ys = OVERVIEW.y.slice(s0, s1);
+
+  const rb = _rebinPeakArrays({{
+    x_spec: xs, y_spec: ys, energy: mu, sigma: sigma,
+    height: p.height || 0, bkg_slope: p.bkg_slope || 0,
+    bkg_level: p.bkg_level || 0,
+  }}, rebinFactor);
+  const bx = rb.x, bSpec = rb.spec, bFit = rb.fit, bBkg = rb.bkg, bTotal = rb.total;
+
+  const isLog = yScale === 'log';
+  const maxY = Math.max(1, ...bSpec, ...bTotal, ...bBkg);
+  const yMax = maxY * 1.1;
+  const yTop = yMax;
+  let yBot;
+  if (isLog) {{
+    const posVals = bSpec.concat(bTotal).filter(v => v > 0);
+    yBot = posVals.length ? Math.max(1, Math.min(...posVals) * 0.5) : 1;
+  }} else {{
+    yBot = Math.min(0, Math.min(0, ...bSpec) * 1.1);
+  }}
+
+  const traces = [
+    {{
+      x: [side_left[0], side_left[0], side_left[1], side_left[1]],
+      y: [yBot, yTop, yTop, yBot],
+      mode: 'lines', fill: 'toself', fillcolor: c.fillSideband,
+      line: {{ color: c.lineSideband, width: 1, dash: 'dot' }},
+      name: 'Sidebands (background estimate)', hoverinfo: 'skip', showlegend: true,
+    }},
+    {{
+      x: [side_right[0], side_right[0], side_right[1], side_right[1]],
+      y: [yBot, yTop, yTop, yBot],
+      mode: 'lines', fill: 'toself', fillcolor: c.fillSideband,
+      line: {{ color: c.lineSideband, width: 1, dash: 'dot' }},
+      hoverinfo: 'skip', showlegend: false,
+    }},
+    {{
+      x: [int_lims[0], int_lims[0], int_lims[1], int_lims[1]],
+      y: [yBot, yTop, yTop, yBot],
+      mode: 'lines', fill: 'toself', fillcolor: c.fillIntegration,
+      line: {{ color: c.lineIntegration, width: 1, dash: 'dot' }},
+      name: 'Fit / integration range', hoverinfo: 'skip', showlegend: true,
+    }},
+    {{
+      x: bx, y: bBkg,
+      mode: 'lines', name: 'Background (linear, from net counts)',
+      line: {{ color: c.lineBackground, width: 2, dash: 'dash', shape: 'hvh' }},
+    }},
+    {{
+      x: bx, y: bFit,
+      mode: 'lines', name: 'Signal fit (Gauss only)',
+      line: {{ color: c.accent, width: 2, shape: 'hvh' }},
+    }},
+    {{
+      x: bx, y: bTotal,
+      mode: 'lines', name: 'Signal + Background (fit + bkg)',
+      line: {{ color: c.text, width: 1, dash: 'dashdot', shape: 'hvh' }},
+    }},
+    {{
+      x: bx, y: bSpec,
+      mode: 'lines', name: 'Signal − Background (data)',
+      line: {{ color: c.signal, width: 1.5, shape: 'hvh' }},
+    }},
+  ];
+
+  const layout = {{
+    margin: {{ t: 40, r: 30, b: 50, l: 60 }},
+    paper_bgcolor: c.bg, plot_bgcolor: c.bg,
+    font: {{ color: c.text }},
+    xaxis: {{ title: 'Energy (keV)', gridcolor: c.grid, zeroline: false }},
+    yaxis: {{ title: 'Counts', gridcolor: c.grid, zeroline: false, type: yScale,
+              range: isLog ? [Math.log10(yBot), Math.log10(Math.max(yMax, yBot * 10) * 1.1)] : undefined }},
+    title: {{ text: `Unassigned peak  —  ${{mu.toFixed(2)}} keV`, font: {{ size: 14, color: c.accent }} }},
+    legend: {{ x: 0.01, y: 0.99, bgcolor: c.legendBg, font: {{ size: 10 }} }},
+    shapes: [{{
+      type: 'line', x0: mu, x1: mu, y0: yBot, y1: yMax * 1.02,
+      line: {{ color: c.ok, width: 1, dash: 'dot' }},
+    }}],
+  }};
+
+  Plotly.react('peakPlot', traces, layout, {{ responsive: true, displayModeBar: true }});
+
+  const candParts = [];
+  const xr = p.xray_candidates || [];
+  if (xr.length) {{
+    candParts.push('<span style="color:var(--text-ok)">X-ray: ' + xr.slice(0, 3).map(x =>
+      `${{_esc(x.name)}} (${{x.line_energy.toFixed(2)}} keV, ${{_esc(x.confidence)}})`).join('; ') + '</span>');
+  }}
+  if (p.natural_background) {{
+    candParts.push('natural background: ' + _esc(p.natural_background));
+  }}
+  const cs = p.candidates || [];
+  if (cs.length) {{
+    candParts.push(cs.slice(0, 3).map(cd =>
+      `${{_esc(cd.isotope)}} @ ${{cd.line_energy.toFixed(2)}} keV ` +
+      `(p=${{cd.probability.toFixed(2)}}, ${{_esc(cd.confidence)}}, ` +
+      `${{cd.n_corroborating}}/${{cd.n_expected}} co-lines)`).join('<br>'));
+  }}
+
+  document.getElementById('infoBar').innerHTML = `
+    <div class="item"><span class="label">Unassigned peak:</span><span class="value">${{mu.toFixed(2)}} keV</span></div>
+    <div class="item"><span class="label">Net Area (fit):</span><span class="value">${{p.net_area != null ? p.net_area : '—'}}</span></div>
+    <div class="item"><span class="label">Significance:</span><span class="value">${{p.significance != null ? p.significance.toFixed(1) + 'σ' : '—'}}</span></div>
+    <div class="item"><span class="label">σ (keV):</span><span class="value">${{p.sigma != null ? p.sigma : '—'}}${{p.sigma_at_bound ? ' *' : ''}}</span></div>
+    <div class="item"><span class="label">χ²/ndf:</span><span class="value">${{p.chi2_red != null ? p.chi2_red : '—'}}</span></div>
+    <div class="item" style="flex-basis:100%"><span class="label">Candidate(s):</span><span class="value">${{candParts.join(' | ') || 'none'}}</span></div>
+  `;
+
+  document.querySelectorAll('#tableBody tr').forEach(tr => tr.classList.remove('active'));
+  document.querySelectorAll('#unassignedBody tr').forEach(tr => {{
+    tr.classList.toggle('active', parseInt(tr.dataset.uidx, 10) === idx);
+  }});
+  const row = document.querySelector(`#unassignedBody tr[data-uidx="${{idx}}"]`);
+  if (row) row.scrollIntoView({{ block: 'nearest' }});
+  document.getElementById('navCounter').textContent = `Unassigned ${{idx + 1}} / ${{UNASSIGNED.length}}`;
+}}
+
 function navigate(dir) {{
+  if (currentMode === 'unassigned' && UNASSIGNED.length) {{
+    let next = currentUnassignedIdx + dir;
+    if (next < 0) next = UNASSIGNED.length - 1;
+    if (next >= UNASSIGNED.length) next = 0;
+    previewUnassigned(next);
+    return;
+  }}
   let next = currentIdx + dir;
   if (next < 0) next = PEAKS.length - 1;
   if (next >= PEAKS.length) next = 0;
