@@ -1,6 +1,6 @@
 #######################################################################
 # Collection of functions for general gamma spectroscopy, written to  #
-# analyse spectrum of samples irradiated at the HISKP Bonn cyclotron. #
+# general gamma/X-ray spectroscopy analysis utilities.                            #
 # Main function is fit_spectrum which identifies peaks in given data. #
 #######################################################################
 
@@ -862,10 +862,15 @@ def validate_isotopes(peaks, table=isp.gamma_table, e_max=None):
 
         # if peaks are scaled for efficiency the activities must increase
         elif all(peaks[pn]['activity']['calibrated'] for pn in current_in_sample):
-            # helper funcs and vars
-            _tmp = [None] * len(current_in_sample)
-            for k in current_in_sample.keys():
-                _tmp[int(k.split('_')[-1])] = k
+            # helper funcs and vars: order sample lines by gamma-table index
+            # (works even when only a subset of line indices is present)
+            _tmp = [
+                k
+                for k, _ in sorted(
+                    current_in_sample.items(),
+                    key=lambda kv: int(kv[0].split("_")[-1]),
+                )
+            ]
             _f = lambda x: peaks[x]['activity']['nominal']
             _g = lambda y: peaks[y]['activity']['sigma']
             _bool_arr = [_f(_tmp[j]) + _g(_tmp[j]) >= _f(_tmp[j+1]) - _g(_tmp[j+1]) for j in range(len(_tmp)-1)]
@@ -1028,7 +1033,7 @@ def subtract_background(sig_counts, bg_counts, sig_live, bg_live):
     return np.round(net).astype(int), scale
 
 
-def fit_peak(x, y, mu_est, sigma_est, bkg_est, yerr=None):
+def fit_peak(x, y, mu_est, sigma_est, bkg_est, yerr=None, mu_tol=None):
     """Fit a single Gaussian peak plus a local linear background.
 
     The model ``gauss + linear`` is fitted simultaneously to the data with
@@ -1052,6 +1057,9 @@ def fit_peak(x, y, mu_est, sigma_est, bkg_est, yerr=None):
     yerr : ndarray, optional
         Standard deviation of ``y`` per channel (statistical error). If not
         given, ``sqrt(max(y, 1))`` is used as a Poisson-like estimate.
+    mu_tol : float, optional
+        Maximum allowed shift of the fitted peak centre from ``mu_est`` in keV.
+        Defaults to ``fitting.mu_tolerance_keV`` from the active configuration.
 
     Returns
     -------
@@ -1065,7 +1073,9 @@ def fit_peak(x, y, mu_est, sigma_est, bkg_est, yerr=None):
     fit_half_sigma = fit_cfg.get("fit_half_sigma", 8.0)
     fit_half_min = fit_cfg.get("fit_half_min_keV", 10.0)
     fit_half_max = fit_cfg.get("fit_half_max_keV", 50.0)
-    mu_tol = fit_cfg.get("mu_tolerance_keV", 3.0)
+    if mu_tol is None:
+        mu_tol = fit_cfg.get("mu_tolerance_keV", 3.0)
+    mu_tol = float(mu_tol)
     sigma_lo, sigma_hi = fit_cfg.get("sigma_bounds_keV", [0.3, 2.5])
 
     x = np.asarray(x, dtype=float)

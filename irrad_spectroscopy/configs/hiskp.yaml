@@ -125,3 +125,25 @@ geometry:
   annual_hours: 8760.0
 report:
   plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js
+  expected_lines:
+    min_relative_probability: 0.05
+spatial_response:
+  D1:
+    # Fitted point-source response from the Eu-152 spatial-variability scan
+    # (45 spectra, 5 lateral x 3 distances x 3 planes; see doc/spatial-response-calibration.md).
+    # R(d,u,v) = K * (d + a)^q / ((d + a)^2 + u^2 + v^2)^((2 + q)/2)
+    reference:
+      d: 30.0
+      u: 0.0
+      v: 0.0
+    models:
+    - energy_keV: 344.28
+      k: 1067.906
+      a: 3.3374
+      q: 0.7668
+      rms_log: 0.0332
+    - energy_keV: 1408.0
+      k: 1093.417
+      a: 3.9297
+      q: 0.3590
+      rms_log: 0.0291

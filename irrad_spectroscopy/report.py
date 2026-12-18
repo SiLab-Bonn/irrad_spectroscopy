@@ -258,6 +258,9 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
         text-align: left; cursor: pointer; user-select: none; white-space: nowrap; z-index: 1; }}
   th:hover {{ background: #1a4a8a; }}
   th .arrow {{ font-size: 0.7em; margin-left: 3px; }}
+  table.report-table th .sort-arrow {{ font-size: 0.7em; margin-left: 3px; }}
+  table.report-table th.sortable-ready {{ cursor: pointer; user-select: none; }}
+  table.report-table th.sortable-ready:hover {{ background: var(--bg-hover); }}
   td {{ padding: 6px 6px; border-bottom: 1px solid var(--bg-primary); white-space: nowrap; }}
   tr {{ cursor: pointer; }}
   tr:hover {{ background: var(--bg-hover); }}
@@ -296,6 +299,12 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
   .report-ok {{ color: var(--text-ok); font-weight: 600; }}
   .report-fail {{ color: var(--text-accent); font-weight: 600; }}
   .report-summary-box {{ display: inline-block; margin-top: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-secondary); font-size: 0.9em; }}
+  details.report-fold {{ margin: 18px 0 8px; }}
+  details.report-fold > summary {{ color: var(--text-accent); font-size: 1.05em; cursor: pointer; border-bottom: 1px solid var(--border); padding-bottom: 4px; user-select: none; }}
+  details.report-fold > summary::marker {{ content: ''; }}
+  details.report-fold > summary::before {{ content: '▸ '; }}
+  details.report-fold[open] > summary::before {{ content: '▾ '; }}
+  details.report-fold[open] > summary {{ margin-bottom: 8px; }}
   .peak-link {{ color: var(--text-accent); text-decoration: underline; cursor: pointer; }}
   .clickable-row {{ cursor: pointer; }}
   .clickable-row:hover {{ background: var(--bg-hover); }}
@@ -326,6 +335,7 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
   <div class="toggle-bar">
     <label><input type="checkbox" id="showFailed" checked onchange="toggleFailed()"> Show failed peaks</label>
     <label><input type="checkbox" id="showOverviewPeaks" onchange="toggleOverviewPeaks()"> Show all peak fits</label>
+    <label><input type="checkbox" id="showMissingOverview" onchange="toggleMissingOverview()"> Show missing expected lines</label>
   </div>
   <div style="flex:1 1 auto; min-height:0; padding: 12px;">
     <div id="overviewPlot" style="width:100%; height:100%;"></div>
@@ -335,6 +345,8 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
 <div id="combinedView" class="view hidden">
   <div class="toggle-bar">
     <label><input type="checkbox" id="showCombinedPeaks" onchange="toggleCombinedPeaks()"> Show all peak fits</label>
+    <label><input type="checkbox" id="showMissingCombined" onchange="toggleMissingCombined()"> Show missing expected lines</label>
+    <label><input type="checkbox" id="showUnassignedCombined" checked onchange="toggleUnassignedCombined()"> Show unassigned peaks</label>
   </div>
   <div style="flex:1 1 auto; min-height:0; padding: 12px;">
     <div id="combinedPlot" style="width:100%; height:100%;"></div>
@@ -404,6 +416,10 @@ let showAllOverviewPeaks = false;
 let showAllCombinedPeaks = false;
 let yScale = 'log';
 let rebinFactor = 1;
+let showMissingExpectedOnly = false;
+let showMissingOverview = false;
+let showMissingCombined = false;
+let showUnassignedCombined = true;
 
 function toggleTheme() {{
   isDark = !isDark;
@@ -460,6 +476,28 @@ function setRebin() {{
   }} else if (activeView === 'peaks') {{
     _redrawPeaksView();
   }}
+}}
+
+function toggleExpectedLines(cb) {{
+  showMissingExpectedOnly = !!cb.checked;
+  document.querySelectorAll('#expectedLinesTable tr.el-row').forEach(tr => {{
+    tr.classList.toggle('hidden', showMissingExpectedOnly && !tr.classList.contains('status-missing'));
+  }});
+}}
+
+function toggleMissingOverview() {{
+  showMissingOverview = document.getElementById('showMissingOverview').checked;
+  drawOverviewFiltered(document.getElementById('showFailed').checked);
+}}
+
+function toggleMissingCombined() {{
+  showMissingCombined = document.getElementById('showMissingCombined').checked;
+  if (combinedDrawn && COMBINED) drawCombined();
+}}
+
+function toggleUnassignedCombined() {{
+  showUnassignedCombined = document.getElementById('showUnassignedCombined').checked;
+  if (combinedDrawn && COMBINED) drawCombined();
 }}
 
 // Sum adjacent channels into bins of `factor` channels. Returns bin-centre
@@ -623,12 +661,29 @@ function drawOverviewFiltered(showFailed) {{
     bgcolor: c.legendBg, borderpad: 2,
   }}));
 
-  // Vertical lines: green for passed, dim for failed
+  // Vertical lines: green for passed, dim for failed, purple for missing expected lines
+  const missingExpected = showMissingOverview
+    ? (REPORT.expected_lines || []).filter(e => e.status === 'missing')
+    : [];
   const shapes = visiblePeaks.map(p => ({{
     type: 'line', x0: p.energy, x1: p.energy, y0: 0, y1: 1,
     yref: 'paper', line: {{ color: (p.quality && p.quality.pass) ? c.ok : '#555',
                             width: (p.quality && p.quality.pass) ? 0.5 : 0.3, dash: 'dot' }},
-  }}));
+  }})).concat(missingExpected.map(e => ({{
+    type: 'line', x0: e.energy, x1: e.energy, y0: 0, y1: 1,
+    yref: 'paper', line: {{ color: '#c792ea', width: 0.8, dash: 'dot' }},
+  }})));
+
+  const missingTrace = missingExpected.length ? {{
+    x: missingExpected.map(e => e.energy),
+    y: missingExpected.map(() => isLog ? yMax * 0.7 : yMax * 0.95),
+    mode: 'markers', name: 'Missing expected lines',
+    marker: {{ color: '#c792ea', size: 18, symbol: 'line-ns-open', line: {{ width: 1, color: '#c792ea' }} }},
+    text: missingExpected.map(e =>
+      `Missing: ${{e.isotope}} ${{e.key}} @ ${{e.energy.toFixed(2)}} keV` +
+      (e.retry_attempted ? ' — fit tried, not significant' : ' — not fitted')),
+    hovertemplate: '%{{text}}<extra></extra>',
+  }} : null;
 
   const layout = {{
     margin: {{ t: 40, r: 30, b: 50, l: 60 }},
@@ -648,6 +703,7 @@ function drawOverviewFiltered(showFailed) {{
 
   const traces = [dataTrace, ...fitTraces];
   if (unassignedTrace) traces.push(unassignedTrace);
+  if (missingTrace) traces.push(missingTrace);
   Plotly.newPlot('overviewPlot', traces, layout, {{ responsive: true }});
 }}
 
@@ -733,10 +789,52 @@ function drawCombined() {{
     }};
   }});
 
+  const missingExpectedCb = showMissingCombined
+    ? (REPORT.expected_lines || []).filter(e => e.status === 'missing')
+    : [];
   const shapes = PEAKS.filter(p => p.quality && p.quality.pass).map(p => ({{
     type: 'line', x0: p.energy, x1: p.energy, y0: 0, y1: 1,
     yref: 'paper', line: {{ color: c.ok, width: 0.5, dash: 'dot' }},
-  }}));
+  }})).concat(missingExpectedCb.map(e => ({{
+    type: 'line', x0: e.energy, x1: e.energy, y0: 0, y1: 1,
+    yref: 'paper', line: {{ color: '#c792ea', width: 0.8, dash: 'dot' }},
+  }})));
+
+  const missingTraceCb = missingExpectedCb.length ? {{
+    x: missingExpectedCb.map(e => e.energy),
+    y: missingExpectedCb.map(() => isLog ? yMax * 0.7 : yMax * 0.95),
+    mode: 'markers', name: 'Missing expected lines',
+    marker: {{ color: '#c792ea', size: 18, symbol: 'line-ns-open', line: {{ width: 1, color: '#c792ea' }} }},
+    text: missingExpectedCb.map(e =>
+      `Missing: ${{e.isotope}} ${{e.key}} @ ${{e.energy.toFixed(2)}} keV` +
+      (e.retry_attempted ? ' — fit tried, not significant' : ' — not fitted')),
+    hovertemplate: '%{{text}}<extra></extra>',
+  }} : null;
+
+  const unassignedTraceCb = (showUnassignedCombined && UNASSIGNED.length) ? {{
+    x: UNASSIGNED.map(p => p.energy),
+    y: UNASSIGNED.map(p => {{
+      let best = 0, bestD = Infinity;
+      for (let i = 0; i < cbX.length; i++) {{
+        const d = Math.abs(cbX[i] - p.energy);
+        if (d < bestD) {{ bestD = d; best = cbSig[i]; }}
+      }}
+      return Math.max(best, 1);
+    }}),
+    mode: 'markers', name: 'Unassigned peaks',
+    marker: {{ color: '#ff9800', size: 9, symbol: 'triangle-up', line: {{ color: '#fff', width: 0.5 }} }},
+    text: UNASSIGNED.map(p => {{
+      const parts = [];
+      const xr = p.xray_candidates || [];
+      if (xr.length) parts.push('X-ray: ' + xr.slice(0, 3).map(x =>
+        `${{x.name}} (${{x.line_energy}} keV, ${{x.confidence}})`).join(', '));
+      if (p.natural_background) parts.push('natural background: ' + p.natural_background);
+      const cs = (p.candidates || []).slice(0, 3).map(c => `${{c.isotope}} (${{c.line_energy}} keV, ${{c.confidence}})`).join(', ');
+      if (cs) parts.push(cs);
+      return `Unassigned ${{p.energy}} keV (${{p.significance}}σ): ${{parts.join(' | ') || 'no match'}}`;
+    }}),
+    hovertemplate: '%{{text}}<extra></extra>',
+  }} : null;
 
   const layout = {{
     margin: {{ t: 40, r: 30, b: 50, l: 60 }},
@@ -754,7 +852,10 @@ function drawCombined() {{
     legend: {{ x: 1.02, y: 1, font: {{ size: 9 }} }},
   }};
 
-  Plotly.newPlot('combinedPlot', [sigTrace, bgTrace, ...fitTraces], layout, {{ responsive: true }});
+  const tracesCb = [sigTrace, bgTrace, ...fitTraces];
+  if (unassignedTraceCb) tracesCb.push(unassignedTraceCb);
+  if (missingTraceCb) tracesCb.push(missingTraceCb);
+  Plotly.newPlot('combinedPlot', tracesCb, layout, {{ responsive: true }});
 }}
 
 function renderUnassigned() {{
@@ -849,6 +950,15 @@ function renderReport() {{
   if (R.background_scale != null) kv('Background scale', R.background_scale.toFixed(4));
   if (R.distance_cm != null) kv('Distance', R.distance_cm.toFixed(1) + ' cm');
   if (R.mass_g != null) kv('Sample mass', R.mass_g.toFixed(1) + ' g' + (R.mass_source ? ' (' + _esc(R.mass_source) + ')' : ''));
+  if (R.spatial_correction) {{
+    const sc = R.spatial_correction;
+    const fparts = Object.entries(sc.factors || {{}}).map(([e, g]) =>
+      `G(${{e}} keV)=${{Number(g).toFixed(3)}}`).join(', ');
+    let txt = `${{sc.width_cm}} × ${{sc.height_cm}} cm object at ${{sc.distance_cm}} cm`;
+    if (sc.u0_cm || sc.v0_cm) txt += ` (offset u=${{sc.u0_cm}}, v=${{sc.v0_cm}} cm)`;
+    if (fparts) txt += ` — ${{fparts}}; activities/doses ×1/G`;
+    kv('Spatial correction', _esc(txt));
+  }}
   if (R.cal_coeffs && R.cal_coeffs.length) {{
     const c = R.cal_coeffs;
     const cal = c[2] ? `E = ${{c[0].toFixed(4)}} + ${{c[1].toFixed(6)}}·ch + ${{c[2].toExponential(2)}}·ch²` : `E = ${{c[0].toFixed(4)}} + ${{c[1].toFixed(6)}}·ch`;
@@ -877,6 +987,41 @@ function renderReport() {{
     html += ` &nbsp;|&nbsp; Annual (×8760 h): <b>${{R.annual_dose_uSv.toFixed(2)}} µSv/y (${{(R.annual_dose_uSv / 1000).toFixed(4)}} mSv/y)</b></div>`;
   }} else {{
     html += '<div class="report-note">No isotope activity results.</div>';
+  }}
+
+  // Expected gamma lines of identified isotopes (including not observed)
+  const EL = R.expected_lines || [];
+  if (EL.length) {{
+    const nMissing = EL.filter(e => e.status === 'missing').length;
+    const minRel = (R.expected_lines_min_relative_probability != null
+      ? R.expected_lines_min_relative_probability * 100 : 5).toFixed(0);
+    html += '<details class="report-fold">';
+    html += `<summary>Expected Gamma Lines — ${{nMissing}} of ${{EL.length}} not observed</summary>`;
+    html += `<div class="report-note" style="margin-bottom:6px">All gamma lines of identified isotopes with table probability ≥ ${{minRel}} % of the isotope's strongest line within the measured energy range. <b>${{nMissing}}</b> of <b>${{EL.length}}</b> lines not observed.<br>` +
+      `Observed A = activity in this peak (line emission activity from the peak fit); Expected A = isotope activity × line probability (expected activity in this peak).<br>` +
+      `<label style="cursor:pointer"><input type="checkbox" ${{showMissingExpectedOnly ? 'checked' : ''}} onchange="toggleExpectedLines(this)"> Show missing only</label></div>`;
+    const statusLabels = {{missing: 'missing', observed: 'observed', blended: 'blended / unresolved', failed: 'fit failed', background: 'background-dominated', unassigned: 'unassigned peak'}};
+    const fmtAct = (v, e) => {{
+      if (v == null || !isFinite(v)) return '—';
+      let s = _fmtSci(v);
+      if (e != null && isFinite(e) && e > 0) s += ' ± ' + _fmtSci(e);
+      return s;
+    }};
+    html += '<table class="report-table" id="expectedLinesTable"><thead><tr><th>Isotope</th><th>Line</th><th>E (keV)</th><th>P</th><th>Rel. P</th><th>Status</th><th>Observed as</th><th>Observed peak A (Bq)</th><th>Expected peak A (Bq)</th></tr></thead><tbody>';
+    for (const el of EL) {{
+      const cls = el.status === 'missing' ? 'report-fail' : ((el.status === 'observed' || el.status === 'blended') ? 'report-ok' : '');
+      const st = statusLabels[el.status] || el.status;
+      const hiddenCls = (showMissingExpectedOnly && el.status !== 'missing') ? ' hidden' : '';
+      html += `<tr class="el-row status-${{el.status}}${{hiddenCls}}">` +
+        `<td>${{_esc(el.isotope)}}</td><td>${{_esc(el.key)}}</td><td>${{el.energy.toFixed(2)}}</td>` +
+        `<td>${{el.probability}}</td><td>${{el.relative_probability}}</td>` +
+        `<td class="${{cls}}">${{_esc(st)}}</td>` +
+        `<td>${{el.observed_peak ? _esc(el.observed_peak) : '—'}}</td>` +
+        `<td>${{fmtAct(el.observed_activity, el.observed_activity_err)}}</td>` +
+        `<td>${{fmtAct(el.expected_activity, el.expected_activity_err)}}</td></tr>`;
+    }}
+    html += '</tbody></table>';
+    html += '</details>';
   }}
 
   // StrlSchV
@@ -957,6 +1102,69 @@ function renderReport() {{
   }}
 
   el.innerHTML = html;
+  el.querySelectorAll('table.report-table').forEach(makeTableSortable);
+}}
+
+function _sortCellInfo(cell) {{
+  const raw = cell.dataset.sortValue;
+  if (raw !== undefined && raw !== '') {{
+    const n = Number(raw);
+    if (isFinite(n)) return {{ numeric: true, value: n }};
+    return {{ numeric: false, value: String(raw).toLowerCase() }};
+  }}
+  const t = cell.textContent.trim();
+  if (t === '' || t === '—' || t === '-') return {{ numeric: true, value: -Infinity }};
+  const m = t.replace(/,/g, '').match(/^[<>]?\\s*[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?/);
+  if (m) {{
+    const n = parseFloat(m[0].replace(/^[<>]\\s*/, ''));
+    if (isFinite(n)) return {{ numeric: true, value: n }};
+  }}
+  return {{ numeric: false, value: t.toLowerCase() }};
+}}
+
+function makeTableSortable(table) {{
+  if (!table || table.dataset.sortableReady) return;
+  table.dataset.sortableReady = '1';
+  const ths = Array.from(table.querySelectorAll('thead th'));
+  ths.forEach((th, colIdx) => {{
+    th.classList.add('sortable-ready');
+    if (!th.querySelector('.sort-arrow')) {{
+      const span = document.createElement('span');
+      span.className = 'sort-arrow';
+      th.appendChild(span);
+    }}
+    th.addEventListener('click', () => {{
+      const dir = th.dataset.sortDir === 'asc' ? 'desc' : 'asc';
+      ths.forEach(other => {{
+        delete other.dataset.sortDir;
+        const sp = other.querySelector('.sort-arrow');
+        if (sp) sp.textContent = '';
+      }});
+      th.dataset.sortDir = dir;
+      const sp = th.querySelector('.sort-arrow');
+      if (sp) sp.textContent = dir === 'asc' ? ' ▲' : ' ▼';
+
+      const tbody = table.tBodies && table.tBodies[0]
+        ? table.tBodies[0] : table.querySelector('tbody');
+      if (!tbody) return;
+      const rows = Array.from(tbody.querySelectorAll('tr')).filter(r => r.cells.length > colIdx);
+      rows.sort((a, b) => {{
+        const ka = _sortCellInfo(a.cells[colIdx]);
+        const kb = _sortCellInfo(b.cells[colIdx]);
+        let cmp;
+        if (ka.numeric && kb.numeric) {{
+          cmp = ka.value - kb.value;
+        }} else {{
+          const sa = ka.numeric ? String(ka.value) : String(ka.value);
+          const sb = kb.numeric ? String(kb.value) : String(kb.value);
+          cmp = sa.localeCompare(sb);
+        }}
+        if (cmp === 0) return 0;
+        return dir === 'asc' ? cmp : -cmp;
+      }});
+      rows.forEach(r => tbody.appendChild(r));
+    }});
+  }});
 }}
 
 function init() {{

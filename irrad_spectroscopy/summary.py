@@ -92,7 +92,7 @@ def scan_reports(root):
                 "strl_pass": report.get("strl_pass"),
                 "strl_unlisted": report.get("strl_unlisted"),
                 "strl": report.get("strl") or [],
-                "regulatory_backend": report.get("regulatory_backend", "strlschv_de"),
+                "regulatory_backend": report.get("regulatory_backend", "none"),
                 "n_peaks": n_peaks,
                 "n_pass": n_pass,
                 "mtime": report_path.stat().st_mtime,

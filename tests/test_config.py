@@ -4,9 +4,17 @@ from irrad_spectroscopy.config import get_config, load_config, reset_config
 
 def test_default_config_available():
     cfg = load_config(None)
-    assert "D1" in cfg["detectors"]
     assert cfg["geometry"]["distance_cm"] == 30.0
+    assert cfg["regulatory"]["backend"] == "none"
+    assert cfg["spatial_response"] == {}
+    reset_config()
+
+
+def test_hiskp_preset_available():
+    cfg = load_config("hiskp")
+    assert "D1" in cfg["detectors"]
     assert cfg["regulatory"]["backend"] == "strlschv_de"
+    assert "D1" in cfg["spatial_response"]
     reset_config()
 
 

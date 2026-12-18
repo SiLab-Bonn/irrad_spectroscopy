@@ -892,7 +892,9 @@ def read_geff(geff_path):
     for pt in points:
         vals = pt.text.split()
         e = float(vals[0])
-        eff = float(vals[1])
+        # GammaVision POINT format:
+        # energy, energy_uncertainty, efficiency, efficiency_uncertainty, ...
+        eff = float(vals[2]) if len(vals) >= 3 else float(vals[1])
         energies.append(e)
         efficiencies.append(eff)
 

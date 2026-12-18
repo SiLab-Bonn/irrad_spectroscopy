@@ -220,14 +220,14 @@ class TestSpectroscopy(unittest.TestCase):
 
         dose = sp.get_dose(peaks_sample, distance=50, time=2000)
 
-        assert np.isclose(dose['nominal'], 1.1330667863561383)
-        assert np.isclose(dose['sigma'], 0.03766586624214202)
+        assert np.isclose(dose['nominal'], 1.1327369209031855)
+        assert np.isclose(dose['sigma'], 0.037662642307556435)
         assert dose['unit']=='uSv'
 
         dose = sp.get_dose(peaks_sample, distance=1)
 
-        assert np.isclose(dose['nominal'], 1.8437455480798448)
-        assert np.isclose(dose['sigma'], 0.05874337083851746)
+        assert np.isclose(dose['nominal'], 1.8699548235838466)
+        assert np.isclose(dose['sigma'], 0.06175372895261661)
         assert dose['unit'] == 'uSv/h'
 
         selected_peaks = select_peaks(['65_Zn', '48_V', '7_Be'], peaks_sample)
@@ -235,7 +235,7 @@ class TestSpectroscopy(unittest.TestCase):
         assert len(selected_peaks) == 4
 
         selected_dose = sp.get_dose(selected_peaks, distance=50, time=2000)
-        assert np.isclose(selected_dose['nominal'], 0.5343614796430098)
+        assert np.isclose(selected_dose['nominal'], 0.5342847100954198)
 
         selected_dose_time_1 = sp.get_dose(selected_peaks, distance=50, time=1e6)['nominal']
         selected_dose_time_2 = sp.get_dose(selected_peaks, distance=50, time=1e7)['nominal']

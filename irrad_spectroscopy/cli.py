@@ -276,6 +276,27 @@ def discover_measurement_folders(root):
     return sorted(found)
 
 
+def _process_folder_worker(folder_str, args_dict):
+    """Worker entry point for parallel folder analysis."""
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    try:
+        load_config(args_dict.get("config"))
+        sub_args = argparse.Namespace(**args_dict)
+        with contextlib.redirect_stdout(buf):
+            _process_folder(Path(folder_str), sub_args)
+        return {"folder": folder_str, "ok": True, "output": buf.getvalue(), "error": None}
+    except BaseException as exc:  # catch SystemExit from _process_folder too
+        return {
+            "folder": folder_str,
+            "ok": False,
+            "output": buf.getvalue(),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
 def _process_folder(folder, args):
     folder = Path(folder).resolve()
     if not folder.is_dir():
@@ -291,6 +312,7 @@ def _process_folder(folder, args):
     sys.stdout = tee
 
     try:
+        print(f"Analysing {folder.name} ...", flush=True)
         if args.no_fit:
             # Just plot raw spectrum
             sig_channels, sig_counts, sig_live, sig_real = read_spe(
@@ -328,6 +350,9 @@ def _process_folder(folder, args):
             auto_identify=args.auto_identify,
             calibration_dir=args.calibration_dir,
             detector=args.detector,
+            object_size=args.object_size,
+            object_offset=args.object_offset,
+            quick=True,
         )
 
         # Print results
@@ -356,6 +381,23 @@ def _process_folder(folder, args):
             print(f"  E = {results['cal_coeffs'][0]:.4f} + {results['cal_coeffs'][1]:.6f} * ch")
 
         print(f"  Energy range: {results['sig_energies'][0]:.1f} - {results['sig_energies'][-1]:.1f} keV")
+
+        sc = results.get("spatial_correction")
+        if sc:
+            factors = ", ".join(
+                f"G({k} keV)={float(v):.3f}"
+                for k, v in (sc.get("factors") or {}).items()
+            )
+            offset_txt = ""
+            if sc.get("u0_cm") or sc.get("v0_cm"):
+                offset_txt = f", offset (u={sc.get('u0_cm'):g}, v={sc.get('v0_cm'):g}) cm"
+            print(
+                f"\nSpatial response correction: {sc['width_cm']:g} x "
+                f"{sc['height_cm']:g} cm object at {sc['distance_cm']:g} cm"
+                f"{offset_txt}"
+            )
+            if factors:
+                print(f"  {factors} -> activities and dose rates multiplied by 1/G")
 
         # Verify calibration: compare peak positions in signal and background
         cal_check = None
@@ -401,42 +443,53 @@ def _process_folder(folder, args):
             if results['scale'] != 1.0:
                 print(f"  Background scale factor: {results['scale']:.4f}")
 
-        # Re-run analysis with calibration correction if significant - this ensures
-        # the HTML report and the background subtraction use aligned energies.
+        # Full analysis (once) with any required calibration correction; the
+        # first pass above was the cheap quick look used only to determine the
+        # alignment correction.
         bg_slope = cal_check['bg_slope'] if cal_check else 0.0
         bg_offset = cal_check['bg_offset'] if cal_check else 0.0
-        if cal_check and cal_check['n_matches'] >= 2 and (
-            abs(cal_check['offset']) > 0.1 or abs(cal_check['slope']) > 1e-4
-            or abs(bg_offset) > 0.1 or abs(bg_slope) > 1e-4
-        ):
-            slope = cal_check['slope']
-            offset = cal_check['offset']
-            print(f"\n  Re-running analysis with linear calibration correction (signal slope={slope:.6f}, offset={offset:.2f} keV; background slope={bg_slope:.6f}, offset={bg_offset:.2f} keV) for corrected report...")
-            results = analyse_measurement(
-                folder=folder,
-                calibration_path=args.calibration,
-                background_path=results['background_path'],
-                distance=args.distance,
-                mass=args.mass,
-                isotope_labels=args.isotope,
-                rough_calibration=args.rough_calibration,
-                output_dir=output_dir,
-                calibration_offset=offset,
-                calibration_slope=slope,
-                bg_calibration_offset=bg_offset,
-                bg_calibration_slope=bg_slope,
-                background_dir=args.background_dir,
-                auto_background=not args.no_background,
-                auto_identify=args.auto_identify,
-                calibration_dir=args.calibration_dir,
-                detector=args.detector,
+        needs_corr = bool(
+            cal_check
+            and cal_check['n_matches'] >= 2
+            and (
+                abs(cal_check['offset']) > 0.1
+                or abs(cal_check['slope']) > 1e-4
+                or abs(bg_offset) > 0.1
+                or abs(bg_slope) > 1e-4
             )
-            sig_energies = results['sig_energies']
-            net_counts = results['net_counts']
+        )
+        slope = cal_check['slope'] if needs_corr else 0.0
+        offset = cal_check['offset'] if needs_corr else 0.0
+        if not needs_corr:
+            bg_slope = 0.0
+            bg_offset = 0.0
+        if needs_corr:
+            print(f"\n  Running full analysis with linear calibration correction (signal slope={slope:.6f}, offset={offset:.2f} keV; background slope={bg_slope:.6f}, offset={bg_offset:.2f} keV) ...")
+        results = analyse_measurement(
+            folder=folder,
+            calibration_path=args.calibration,
+            background_path=results['background_path'],
+            distance=args.distance,
+            mass=args.mass,
+            isotope_labels=args.isotope,
+            rough_calibration=args.rough_calibration,
+            output_dir=output_dir,
+            calibration_offset=offset,
+            calibration_slope=slope,
+            bg_calibration_offset=bg_offset,
+            bg_calibration_slope=bg_slope,
+            background_dir=args.background_dir,
+            auto_background=not args.no_background,
+            auto_identify=args.auto_identify,
+            calibration_dir=args.calibration_dir,
+            detector=args.detector,
+            object_size=args.object_size,
+            object_offset=args.object_offset,
+        )
+        sig_energies = results['sig_energies']
+        net_counts = results['net_counts']
+        if needs_corr:
             print(f"  Report and plots regenerated with corrected energies")
-        else:
-            sig_energies = results['sig_energies']
-            net_counts = results['net_counts']
 
         # Get background live time from background file
         bg_live = None
@@ -519,6 +572,17 @@ def _process_folder(folder, args):
         else:
             print("\nNo unassigned significant peaks found.")
 
+        exp_lines = results.get('expected_lines') or []
+        if exp_lines:
+            n_missing = sum(1 for el in exp_lines if el.get('status') == 'missing')
+            n_listed = len(exp_lines)
+            print(
+                f"\nExpected gamma lines of identified isotopes: "
+                f"{n_listed} considered, {n_listed - n_missing} observed/covered, "
+                f"{n_missing} not observed"
+            )
+            print("  (see HTML report tab 'Expected Gamma Lines')")
+
         # Fitted plot
         from irrad_spectroscopy.spectroscopy import interpolate_bkg
         if results.get('calibration_slope', 0.0) != 0.0 or results.get('calibration_offset', 0.0) != 0.0:
@@ -562,26 +626,38 @@ def _process_folder(folder, args):
                           f"{a['activity']:10.2e} +/- {a['activity_err']:.2e} "
                           f"{d:14.6f} {status:>10s}")
 
-            # Isotopes (skip natural-background indicator lines)
+            # Isotopes: prefer the global hypothesis-fit result computed by
+            # analyse_measurement; fall back to weighted per-line mean.
             natural_bases = {k.rsplit('_', 1)[0] for k in NATURAL_BACKGROUND}
-            iso_activity_filtered = {}
-            iso_dose_filtered = {}
-            for name, act_info in activities.items():
-                q = act_info.get('quality', {})
-                if not q.get('pass', False):
-                    continue
-                iso = '_'.join(name.split('_')[:-1])
-                if iso in natural_bases:
-                    continue
-                if iso not in iso_activity_filtered:
-                    iso_activity_filtered[iso] = {'activity': 0, 'activity_err_sq': 0, 'lines': []}
-                    iso_dose_filtered[iso] = 0.0
-                iso_activity_filtered[iso]['activity'] += act_info['activity']
-                iso_activity_filtered[iso]['activity_err_sq'] += act_info['activity_err'] ** 2
-                iso_activity_filtered[iso]['lines'].append(name)
-                iso_dose_filtered[iso] += dose_rates.get(name, 0.0)
-            for iso in iso_activity_filtered:
-                iso_activity_filtered[iso]['activity_err'] = np.sqrt(iso_activity_filtered[iso]['activity_err_sq'])
+            iso_activity_filtered = results.get('iso_activity')
+            iso_dose_filtered = results.get('iso_dose')
+            if iso_activity_filtered is None or iso_dose_filtered is None:
+                iso_activity_filtered = {}
+                iso_dose_filtered = {}
+                _agg = {}
+                for name, act_info in activities.items():
+                    q = act_info.get('quality', {})
+                    if not q.get('pass', False):
+                        continue
+                    iso = '_'.join(name.split('_')[:-1])
+                    if iso in natural_bases:
+                        continue
+                    if iso not in _agg:
+                        _agg[iso] = {'sum_w': 0.0, 'sum_wx': 0.0, 'dose_coeff': 0.0, 'lines': []}
+                    _act = float(act_info['activity'])
+                    _err = float(act_info.get('activity_err', 0.0) or 0.0)
+                    _w = 1.0 / (_err * _err) if (_err > 0 and np.isfinite(_err)) else 1.0
+                    _agg[iso]['sum_w'] += _w
+                    _agg[iso]['sum_wx'] += _w * _act
+                    if _act > 0:
+                        _agg[iso]['dose_coeff'] += dose_rates.get(name, 0.0) / _act
+                    _agg[iso]['lines'].append(name)
+                for iso, _d in _agg.items():
+                    _sw = _d['sum_w']
+                    _act = float(_d['sum_wx'] / _sw) if _sw > 0 else 0.0
+                    _err = float(np.sqrt(1.0 / _sw)) if _sw > 0 else 0.0
+                    iso_activity_filtered[iso] = {'activity': _act, 'activity_err': _err, 'lines': _d['lines']}
+                    iso_dose_filtered[iso] = _act * _d.get('dose_coeff', 0.0)
 
             n_pass = sum(1 for a in activities.values() if a.get('quality', {}).get('pass', False))
             n_fail = len(activities) - n_pass
@@ -589,7 +665,7 @@ def _process_folder(folder, args):
                   f"summation and Freigabeberechnung, {n_fail} failed peaks excluded)")
 
             print(f"\n{'='*90}")
-            print(f"  ISOTOPES (summed over all lines, failed peaks excluded)")
+            print(f"  ISOTOPES (global hypothesis fit / weighted line combination)")
             print(f"{'='*90}")
             print(f"  {'Isotope':<20s} {'Lines':>6s} {'Activity (Bq)':>25s} {'Dose Rate (uSv/h)':>20s} {'Half-life':>15s}")
             print(f"  {'-'*20} {'-'*6} {'-'*25} {'-'*20} {'-'*15}")
@@ -722,7 +798,8 @@ def main():
     parser.add_argument(
         "--config",
         default=None,
-        help="YAML configuration file overriding the built-in defaults",
+        help="YAML configuration file or bundled preset name (hiskp, generic) "
+             "overriding the built-in defaults",
     )
     parser.add_argument(
         "--detector",
@@ -738,13 +815,13 @@ def main():
         "--background",
         "-b",
         default=None,
-        help="Path to background .Spe file (auto-detected if not given)",
+        help="Path to background .Spe file (auto-detected from background_dirs if not given)",
     )
     parser.add_argument(
         "--background-dir",
         default=None,
-        help="Directory to search for background spectra (default: Untergrund/ next to "
-             "or above the measurement folder)",
+        help="Directory to search for background spectra (default: configured background_dirs "
+             "next to or above the measurement folder)",
     )
     parser.add_argument(
         "--no-background",
@@ -777,6 +854,26 @@ def main():
         help="Source-detector distance in cm (default: geometry.distance_cm from config, 30 cm)",
     )
     parser.add_argument(
+        "--object-size",
+        "--object-dimensions",
+        nargs=2,
+        type=float,
+        metavar=("WIDTH", "HEIGHT"),
+        default=None,
+        help="Apply spatial response correction for a uniformly emitting "
+             "centred rectangular object of size WIDTH x HEIGHT cm in front of "
+             "the detector (requires spatial_response in the active config, "
+             "e.g. --config hiskp or a custom config)",
+    )
+    parser.add_argument(
+        "--object-offset",
+        nargs=2,
+        type=float,
+        metavar=("U", "V"),
+        default=None,
+        help="Lateral offset of the object centre in cm (default: centred on axis)",
+    )
+    parser.add_argument(
         "--no-fit",
         action="store_true",
         help="Skip peak fitting, only plot raw spectrum",
@@ -806,6 +903,15 @@ def main():
         default=None,
         help="Sample mass in g for Bq/g calculation (default: read from folder metadata, else 100 g)",
     )
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Number of parallel worker processes when analysing multiple "
+             "measurement folders (default: 1; use 0 for all CPU cores)",
+    )
     args = parser.parse_args()
 
     try:
@@ -828,16 +934,55 @@ def main():
         print(f"Discovered {len(folders)} measurement folder(s) under {folder}")
 
     failed = []
+    jobs = int(args.jobs or 0)
+    if jobs <= 0:
+        jobs = min(len(folders), os.cpu_count() or 1)
+    jobs = max(1, min(jobs, len(folders)))
+
+    tasks = []
     for sub in folders:
         sub_args = args
         if len(folders) > 1 and args.output:
             sub_args = argparse.Namespace(**vars(args))
             sub_args.output = str(Path(args.output) / sub.name)
-        try:
-            _process_folder(sub, sub_args)
-        except Exception as exc:
-            failed.append((sub, exc))
-            print(f"ERROR analysing {sub}: {exc}", file=sys.stderr)
+        tasks.append((sub, sub_args))
+
+    if jobs > 1 and len(tasks) > 1:
+        if args.show:
+            parser.error("--show cannot be combined with --jobs > 1")
+        from concurrent.futures import ProcessPoolExecutor
+
+        print(f"Running {len(tasks)} measurement folders with {jobs} worker(s)...")
+        with ProcessPoolExecutor(max_workers=jobs) as executor:
+            future_map = {
+                executor.submit(
+                    _process_folder_worker, str(sub), dict(vars(sub_args))
+                ): sub
+                for sub, sub_args in tasks
+            }
+            from concurrent.futures import as_completed
+
+            for fut in as_completed(future_map):
+                sub = future_map[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    failed.append((sub, exc))
+                    print(f"ERROR analysing {sub}: {exc}", file=sys.stderr)
+                    continue
+                if res.get("output"):
+                    print(res["output"], end="")
+                if not res.get("ok"):
+                    exc = RuntimeError(res.get("error") or "unknown error")
+                    failed.append((sub, exc))
+                    print(f"ERROR analysing {sub}: {res.get('error')}", file=sys.stderr)
+    else:
+        for sub, sub_args in tasks:
+            try:
+                _process_folder(sub, sub_args)
+            except Exception as exc:
+                failed.append((sub, exc))
+                print(f"ERROR analysing {sub}: {exc}", file=sys.stderr)
 
     if failed:
         print(f"\n{len(failed)} of {len(folders)} measurement folder(s) failed:")

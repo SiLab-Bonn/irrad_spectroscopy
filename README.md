@@ -35,11 +35,30 @@ source venv/bin/activate
 pip install -e ".[test,examples]"
 ```
 
+> **Note (editable install from a parent folder):** If you run the CLI from a
+> directory that contains the repository folder `irrad_spectroscopy/` (for
+> example the `spectrum_check/` folder) and your `PYTHONPATH` contains the
+> current directory, setuptools' default "lenient" editable finder can be
+> shadowed by that folder. Use the compatibility editable mode instead:
+>
+> ```bash
+> pip install -e ".[test,examples]" --config-settings editable_mode=compat
+> ```
+
 ### Install with pip (from a wheel or source checkout)
 
 ```bash
 pip install .
 ```
+
+## Documentation
+
+Detailed documentation is in the [`doc/`](doc/) folder:
+
+- [Analysis workflow](doc/analysis-workflow.md)
+- [Peak finding and isotope hypothesis fitting](doc/peak-finding.md)
+- [Spatial response calibration](doc/spatial-response-calibration.md)
+- [Using the package outside HISKP/Bonn](doc/using-outside-hiskp.md)
 
 ## Quick Start
 
@@ -57,6 +76,11 @@ irrad-analyse-folder /path/to/folder --distance 20 --mass 50
 
 # Use rough calibration from annihilation and K-40 peaks
 irrad-analyse-folder /path/to/folder --rough-calibration
+
+# Analyse all measurement folders under a parent directory in parallel
+irrad-analyse-folder /path/to/parent --jobs 4
+# or use all CPU cores
+irrad-analyse-folder /path/to/parent --jobs 0
 
 # Override background file
 irrad-analyse-folder /path/to/folder --background /path/to/background.Spe
@@ -96,16 +120,23 @@ The script automatically:
 
 ### Configuration
 
-The built-in defaults match the HISKP/Bonn setup (D1/D5/D3 detectors, GammaVision
-directory layout, StrlSchV Anlage 4). Any part can be overridden with a YAML
-file passed via `--config`:
+The built-in defaults are institution-neutral: no detector registry,
+generic calibration/background directory search, no regulatory backend and no
+spatial response model. Any part can be overridden with a YAML file passed via
+`--config`:
 
 ```bash
 irrad-analyse-folder /path/to/folder --config my_config.yaml
 ```
 
-A complete reference configuration is shipped as
-`irrad_spectroscopy/configs/hiskp.yaml`. Common overrides:
+Bundled presets can be selected by name:
+
+- `--config hiskp` — HISKP/Bonn setup (D1/D5/D3 registry, German StrlSchV
+  Anlage 4, D1 spatial response).
+- `--config generic` — commented template for other institutes.
+
+The complete HISKP reference is `irrad_spectroscopy/configs/hiskp.yaml`; the
+generic template is `irrad_spectroscopy/configs/generic.yaml`. Common overrides:
 
 ```yaml
 detectors:
@@ -134,7 +165,7 @@ geometry:
   distance_cm: 30
 
 regulatory:
-  backend: strlschv_de   # or "none"
+  backend: none          # "strlschv_de" for German StrlSchV Anlage 4 or "none"
 
 report:
   plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js

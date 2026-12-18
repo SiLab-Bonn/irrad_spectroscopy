@@ -1,9 +1,12 @@
 """Configuration handling for irrad_spectroscopy.
 
-The default configuration reproduces the HISKP/Bonn setup (D1/D5/D3 detectors,
-GammaVision calibration/background layout, StrlSchV Anlage 4, ...).  A YAML
-file can override any subset of the defaults via the ``--config`` CLI option or
-``load_config(path)``.
+The built-in defaults are institution-neutral (no detector registry, generic
+calibration/background directory search, no regulatory backend, no spatial
+response model).  A YAML file can override any subset via ``--config`` or
+``load_config(path)``.  The HISKP/Bonn preset is shipped as
+``irrad_spectroscopy/configs/hiskp.yaml`` and can be selected with
+``--config hiskp``; a commented template for other institutes is
+``configs/generic.yaml``.
 """
 from copy import deepcopy
 from pathlib import Path
@@ -11,16 +14,24 @@ from pathlib import Path
 import yaml
 
 DEFAULT_CONFIG = {
-    "detectors": {
-        "D1": {"serial": "18066047", "detnum": "5"},
-        "D5": {"serial": "18066048", "detnum": "6"},
-        "D3": {"serial": "18033052", "detnum": "1"},
-    },
+    "detectors": {},
     "paths": {
         "detector_name_regex": r"(?:^|[_-])(D\d+)(?:[_-]|$)",
-        "calibration_dirs": ["Caliibrations", "Calibration"],
-        "background_dirs": ["Untergrund", "background", "backgrounds", "hintergrund"],
-        "background_keywords": ["untergrund", "bg", "background", "hintergrund"],
+        "calibration_dirs": [
+            "Calibration",
+            "calibrations",
+            "Calibrations",
+            "Caliibrations",
+        ],
+        "background_dirs": [
+            "background",
+            "backgrounds",
+            "Background",
+            "Backgrounds",
+            "Untergrund",
+            "hintergrund",
+        ],
+        "background_keywords": ["background", "bg", "untergrund", "hintergrund"],
         "read_mass_from_metadata": True,
     },
     "calibration": {
@@ -120,7 +131,7 @@ DEFAULT_CONFIG = {
         "sideband_min_keV": 4.0,
     },
     "regulatory": {
-        "backend": "strlschv_de",
+        "backend": "none",
     },
     "geometry": {
         "distance_cm": 30.0,
@@ -130,7 +141,11 @@ DEFAULT_CONFIG = {
     },
     "report": {
         "plotly_js": "https://cdn.plot.ly/plotly-2.35.0.min.js",
+        "expected_lines": {
+            "min_relative_probability": 0.05,
+        },
     },
+    "spatial_response": {},
 }
 
 _ACTIVE_CONFIG = deepcopy(DEFAULT_CONFIG)
@@ -171,6 +186,18 @@ def load_config(path=None, overrides=None):
     global _ACTIVE_CONFIG
     cfg = deepcopy(DEFAULT_CONFIG)
     if path is not None:
+        path = Path(path).expanduser()
+        if not path.is_file():
+            # Allow preset names like --config hiskp / --config generic
+            configs_dir = Path(__file__).resolve().parent / "configs"
+            for candidate in (
+                configs_dir / str(path),
+                configs_dir / f"{path}.yaml",
+                configs_dir / f"{path}.yml",
+            ):
+                if candidate.is_file():
+                    path = candidate
+                    break
         with open(path, "r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
         if not isinstance(data, dict):

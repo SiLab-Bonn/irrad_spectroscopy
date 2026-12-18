@@ -8,6 +8,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.signal import find_peaks
 
 from irrad_spectroscopy.config import DEFAULT_CONFIG, get_config
+from irrad_spectroscopy.hypothesis import solve_isotope_hypotheses
 from irrad_spectroscopy.physics import calculate_activity_and_dose
 from irrad_spectroscopy.report import generate_peak_report
 from irrad_spectroscopy.spec_utils import (
@@ -22,6 +23,12 @@ from irrad_spectroscopy.spec_utils import (
     read_geff,
     read_spe,
     rough_calibration_from_peaks,
+)
+from irrad_spectroscopy.spatial import (
+    configured_rectangle_factors,
+    rectangle_factor_from_config,
+    spatial_models_from_config,
+    spatial_section_for_detector,
 )
 from irrad_spectroscopy.spectroscopy import (
     fit_peak,
@@ -417,7 +424,6 @@ def find_unassigned_peaks(
     sm = uniform_filter1d(net, size=w)
     noise = np.sqrt(np.maximum(sig + bg, 1.0))
     noise_sm = uniform_filter1d(noise, size=w) / np.sqrt(w)
-
     # Exclude regions already explained by fitted peaks.
     excluded = []
     for pk in found_peaks.values():
@@ -432,6 +438,8 @@ def find_unassigned_peaks(
     )
 
     candidates = []
+    yerr_unassigned = np.sqrt(np.maximum(sig + bg, 1.0))
+    prefilter_sigma = max(abs(sigma_keV), 0.3)
     for j in idx:
         if E[j] < min_energy:
             continue
@@ -439,8 +447,16 @@ def find_unassigned_peaks(
             continue
         if sm[j] < 2.5 * noise_sm[j]:
             continue
+        # Cheap local pre-significance check before running a full curve fit.
+        m_pre = np.abs(E - E[j]) <= max(2.0 * prefilter_sigma, 1.0)
+        if not np.any(m_pre):
+            continue
+        s_pre = float(sig[m_pre].sum())
+        b_pre = float(bg[m_pre].sum())
+        sig_pre = (s_pre - b_pre) / np.sqrt(max(s_pre + b_pre, 1.0))
+        if sig_pre < 0.7 * min_significance:
+            continue
         mu_est = float(E[j])
-        yerr_unassigned = np.sqrt(np.maximum(sig + bg, 1.0))
         result = fit_peak(E, net, mu_est, sigma_keV, 0.0, yerr=yerr_unassigned)
         if result is None:
             continue
@@ -546,11 +562,14 @@ def identify_unassigned_peaks(
         m = np.abs(E - line_energy) <= tol
         if not np.any(m):
             return False
-        s_sum = float(sig[m].sum())
-        b_sum = float(bg[m].sum())
-        excess = s_sum - b_sum
-        err = np.sqrt(max(s_sum + b_sum, 1.0))
-        return excess > 3.0 * err and excess > 0
+        # Require an actual peak-like local excess, not just a positive sum
+        # over a window (which is easily faked by continuum fluctuations).
+        excess = sig[m] - bg[m]
+        noise = np.sqrt(np.maximum(sig[m] + bg[m], 1.0))
+        if excess.size == 0:
+            return False
+        j = int(np.argmax(excess))
+        return bool(excess[j] > 3.0 * noise[j] and excess[j] > 0)
 
     enriched = []
     for peak in unassigned:
@@ -652,7 +671,14 @@ def fit_peaks(
     sigma_keV=None,
     yerr=None,
 ):
-    """Fit all expected peaks in the spectrum.
+    """Fit expected gamma lines using local maxima discovered in the spectrum.
+
+    Instead of fitting every expected line independently (which lets nearby
+    dense lines steal each other's peaks and get suppressed by the duplicate
+    check), the spectrum is searched for local maxima first.  Each expected
+    line is associated with the nearest local maximum within the search
+    tolerance; each physical peak is fitted only once and assigned to the most
+    appropriate expected line.
 
     Parameters
     ----------
@@ -670,70 +696,158 @@ def fit_peaks(
         Background values per channel
     sigma_keV : float
         Initial sigma estimate in keV
+    yerr : ndarray, optional
+        Statistical uncertainty of the net counts per channel
 
     Returns
     -------
     dict
-        Dictionary of found peaks with fit results
+        Dictionary of found peaks with fit results.
     """
-    if bkg_vals is None:
-        bkg_vals = np.zeros_like(sig_energies)
     cfg = get_config()
     fit_cfg = cfg.get("fitting", {})
     if sigma_keV is None:
         sigma_keV = fit_cfg.get("sigma_keV", 0.65)
-    mu_tol = fit_cfg.get("mu_tolerance_keV", 3.0)
-    height_sig = fit_cfg.get("peak_height_significance", 3.0)
+    mu_tol = float(fit_cfg.get("mu_tolerance_keV", 3.0))
+    mu_tol_fit = float(fit_cfg.get("mu_tolerance_fit_keV", min(mu_tol, 1.5)))
+    search_half = float(fit_cfg.get("peak_search_keV", mu_tol))
+    height_sig = float(fit_cfg.get("peak_height_significance", 3.0))
 
-    found_peaks = {}
-    n_ch = len(sig_energies)
-    energies_arr = np.asarray(sig_energies, dtype=float)
+    E = np.asarray(sig_energies, dtype=float)
+    net = np.asarray(net_counts, dtype=float)
+    n_ch = len(E)
+    if n_ch < 5:
+        return {}
+    if bkg_vals is None:
+        bkg_arr = np.zeros_like(E)
+    else:
+        bkg_arr = np.asarray(bkg_vals, dtype=float)
+        if len(bkg_arr) != n_ch:
+            bkg_arr = np.zeros_like(E)
+    if yerr is None:
+        yerr_arr = np.sqrt(np.maximum(net, 1.0))
+    else:
+        yerr_arr = np.asarray(yerr, dtype=float)
+        if len(yerr_arr) != n_ch:
+            yerr_arr = np.sqrt(np.maximum(net, 1.0))
 
-    for name, ep_energy in sorted(expected_peaks.items(), key=lambda x: x[1]):
-        # Find the closest channel using the full (possibly quadratic) energy
-        # calibration grid rather than assuming a strictly linear calibration.
-        if energies_arr[0] <= energies_arr[-1]:
-            ch_est = int(np.searchsorted(energies_arr, ep_energy))
-            if ch_est >= n_ch:
-                ch_est = n_ch - 1
-            if ch_est > 0 and abs(energies_arr[ch_est - 1] - ep_energy) < abs(
-                energies_arr[ch_est] - ep_energy
-            ):
-                ch_est -= 1
-        else:
-            ch_est = int(np.argmin(np.abs(energies_arr - ep_energy)))
-        if ch_est < 0 or ch_est >= n_ch:
+    step = float(np.median(np.abs(np.diff(E)))) if n_ch > 1 else 1.0
+    if not np.isfinite(step) or step <= 0:
+        return {}
+
+    # Smooth over roughly one resolution sigma to suppress bin-to-bin noise
+    # before locating local maxima.
+    w = max(3, int(round(abs(sigma_keV) / step)) | 1)
+    if w % 2 == 0:
+        w += 1
+    sm = uniform_filter1d(net, size=w, mode="nearest")
+
+    is_local = np.zeros(n_ch, dtype=bool)
+    if n_ch >= 3:
+        is_local[1:-1] = (sm[1:-1] >= sm[:-2]) & (sm[1:-1] >= sm[2:])
+        is_local[0] = sm[0] >= sm[1]
+        is_local[-1] = sm[-1] >= sm[-2]
+    else:
+        is_local[:] = True
+
+    try:
+        probs = get_isotope_info(info="probability")
+    except Exception:
+        probs = {}
+
+    # Associate each expected line with the nearest local maximum within the
+    # search tolerance. Multiple expected lines may map to the same local max
+    # (unresolved doublets); that physical peak will be fitted once.
+    candidates = {}
+    for name, ep in sorted(expected_peaks.items(), key=lambda kv: float(kv[1])):
+        ep = float(ep)
+        if ep < E[0] - search_half or ep > E[-1] + search_half:
             continue
+        m = np.abs(E - ep) <= search_half
+        if not np.any(m):
+            continue
+        idxs = np.flatnonzero(m & is_local)
+        if idxs.size == 0:
+            continue
+        # nearest local maximum to the tabulated line energy
+        j = int(idxs[np.argmin(np.abs(E[idxs] - ep))])
+        try:
+            prob = float(probs.get(name, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            prob = 0.0
+        candidates.setdefault(j, []).append((name, ep, prob))
 
-        bkg_est = bkg_vals[ch_est]
+    cand_fits = []
+    for j, entries in candidates.items():
+        mu_est = float(E[j])
+        bkg_est = float(bkg_arr[j]) if np.isfinite(bkg_arr[j]) else 0.0
         result = fit_peak(
-            sig_energies.astype(float),
-            net_counts.astype(float),
-            ep_energy,
+            E,
+            net,
+            mu_est,
             sigma_keV,
             bkg_est,
-            yerr=yerr,
+            yerr=yerr_arr,
+            mu_tol=mu_tol_fit,
+        )
+        if result is None:
+            continue
+        mu_fit = float(result["popt"][0])
+        sigma_fit = abs(float(result["popt"][1]))
+        h_fit = float(result["popt"][-1])
+        bkg_threshold = max(bkg_est, 1.0)
+        if h_fit <= height_sig * np.sqrt(bkg_threshold):
+            continue
+        cand_fits.append(
+            {
+                "mu": mu_fit,
+                "sigma": sigma_fit,
+                "height": h_fit,
+                "result": result,
+                "entries": list(entries),
+            }
         )
 
-        if result is not None:
-            mu_fit = result["popt"][0]
-            h_fit = result["popt"][-1]
-
-            # Check if peak already found (within the configured tolerance)
-            already_found = any(
-                abs(mu_fit - v["peak_fit"]["popt"][0]) < mu_tol
-                for v in found_peaks.values()
+    # Merge fits that converged onto the same physical peak (local maxima or
+    # fit drift can yield several candidates for one peak).
+    cand_fits.sort(key=lambda x: -x["height"])
+    merged = []
+    for fit in cand_fits:
+        duplicate = None
+        for kept in merged:
+            tol_merge = max(0.35, 0.4 * (fit["sigma"] + kept["sigma"]))
+            if abs(fit["mu"] - kept["mu"]) <= tol_merge:
+                duplicate = kept
+                break
+        if duplicate is not None:
+            existing = {ent[0] for ent in duplicate["entries"]}
+            duplicate["entries"].extend(
+                ent for ent in fit["entries"] if ent[0] not in existing
             )
+        else:
+            merged.append(fit)
 
-            # Check if peak is significant (height > threshold * sqrt(bkg))
-            if not already_found and h_fit > height_sig * np.sqrt(max(bkg_est, 1)):
-                found_peaks[name] = {
-                    "peak_fit": result,
-                    "background": result["background"],
-                }
+    found_peaks = {}
+    for fit in merged:
+        mu_fit = fit["mu"]
+        eligible = [
+            ent
+            for ent in fit["entries"]
+            if abs(ent[1] - mu_fit) <= max(mu_tol, mu_tol_fit)
+        ]
+        if not eligible:
+            continue
+        eligible.sort(key=lambda ent: (abs(ent[1] - mu_fit), -ent[2]))
+        chosen_name = eligible[0][0]
+        if chosen_name in found_peaks:
+            continue
+        found_peaks[chosen_name] = {
+            "peak_fit": fit["result"],
+            "background": fit["result"]["background"],
+            "shared_lines": [ent[0] for ent in eligible],
+        }
 
     return found_peaks
-
 
 def analyse_measurement(
     folder,
@@ -753,6 +867,9 @@ def analyse_measurement(
     auto_identify=False,
     calibration_dir=None,
     detector=None,
+    object_size=None,
+    object_offset=None,
+    quick=False,
 ):
     """Analyse a measurement folder.
 
@@ -802,6 +919,14 @@ def analyse_measurement(
         Additional directory searched for detector calibrations.
     detector : str, optional
         Explicit detector name; overrides detection from filename/header.
+    object_size : (width, height), optional
+        If given, apply the spatial response correction (``spatial_response``
+        in the active configuration) for a centred rectangular object of size
+        ``width x height`` cm in the plane at the measurement distance.  Peak
+        activities and dose rates are multiplied by ``1 / G(energy, width,
+        height, distance)``.
+    object_offset : (u, v), optional
+        Lateral offset of the object centre in cm (default: centred on axis).
 
     Returns
     -------
@@ -962,6 +1087,34 @@ def analyse_measurement(
     else:
         _var_net = sig_counts.astype(float)
     net_counts_err = np.sqrt(np.maximum(_var_net, 1.0))
+
+    if quick:
+        return {
+            "folder": folder,
+            "signal_path": signal_path,
+            "background_path": background_path,
+            "background_auto": background_auto,
+            "background_delta_days": background_delta_days,
+            "background_info": background_info,
+            "detector": detector,
+            "measurement_date": meas_date,
+            "geff_path": geff_path,
+            "energy_cal": energy_cal,
+            "cal_coeffs": cal_coeffs,
+            "calibration_slope": calibration_slope,
+            "calibration_offset": calibration_offset,
+            "bg_calibration_slope": bg_calibration_slope,
+            "bg_calibration_offset": bg_calibration_offset,
+            "sig_live": sig_live,
+            "distance_cm": float(distance),
+            "mass_g": float(mass),
+            "mass_source": mass_source,
+            "sig_energies": sig_energies,
+            "sig_counts": sig_counts,
+            "net_counts": net_counts,
+            "bg_scaled": bg_scaled,
+            "scale": scale,
+        }
 
     # Interpolate background - use corrected energy calibration if offset is applied
     if calibration_offset != 0 or calibration_slope != 0:
@@ -1165,6 +1318,138 @@ def analyse_measurement(
                 }
             )
 
+    # Optional spatial response correction for a rectangular extended object.
+    spatial_correction = None
+    spatial_cfg_applied = None
+    spatial_size_applied = None
+    spatial_offset_applied = (0.0, 0.0)
+    if object_size is not None:
+        try:
+            width_obj, height_obj = float(object_size[0]), float(object_size[1])
+        except (TypeError, ValueError, IndexError):
+            raise ValueError("object_size must be a pair (width_cm, height_cm)")
+        if width_obj <= 0 or height_obj <= 0:
+            raise ValueError("object_size width and height must be positive")
+        if object_offset is None:
+            u0_obj, v0_obj = 0.0, 0.0
+        else:
+            u0_obj, v0_obj = float(object_offset[0]), float(object_offset[1])
+        spatial_cfg = spatial_section_for_detector(
+            cfg.get("spatial_response"), detector=detector
+        )
+        # Validate configuration and compute summary factors per configured model
+        models = spatial_models_from_config(spatial_cfg)
+        factors_by_energy = {
+            f"{energy:g}": float(factor)
+            for energy, factor in configured_rectangle_factors(
+                spatial_cfg,
+                width_obj,
+                height_obj,
+                float(distance),
+                u0=u0_obj,
+                v0=v0_obj,
+            )
+        }
+        spatial_cfg_applied = spatial_cfg
+        spatial_size_applied = (width_obj, height_obj)
+        spatial_offset_applied = (u0_obj, v0_obj)
+        spatial_correction = {
+            "detector": detector,
+            "width_cm": width_obj,
+            "height_cm": height_obj,
+            "u0_cm": u0_obj,
+            "v0_cm": v0_obj,
+            "distance_cm": float(distance),
+            "factors": factors_by_energy,
+            "model_energies_keV": [float(e) for e, _ in models],
+        }
+        if activities:
+            for name, act_info in list(activities.items()):
+                mu = float(act_info.get("energy", 0.0))
+                g = rectangle_factor_from_config(
+                    spatial_cfg,
+                    width_obj,
+                    height_obj,
+                    float(distance),
+                    energy=mu,
+                    u0=u0_obj,
+                    v0=v0_obj,
+                )
+                if not np.isfinite(g) or g <= 0:
+                    raise ValueError(
+                        f"Invalid spatial response factor G={g} for peak {name} at {mu} keV"
+                    )
+                corr = 1.0 / g
+                act_info["activity"] = float(act_info.get("activity", 0.0)) * corr
+                act_info["activity_err"] = float(act_info.get("activity_err", 0.0)) * corr
+                act_info["spatial_factor"] = corr
+                act_info["spatial_G"] = g
+                if name in dose_rates:
+                    dose_rates[name] = float(dose_rates[name]) * corr
+
+    # Global isotope-hypothesis fit: evaluate all fitted/unassigned peaks
+    # jointly, including absence constraints for expected lines that were not
+    # observed.  This allows one peak to be shared among isotope hypotheses and
+    # suppresses isotopes whose strong lines are missing.
+    hypothesis_result = None
+    gamma_table = _load_full_gamma_table()
+    if has_efficiency and activities:
+        obs_peaks = []
+        for _name, _act in activities.items():
+            _net = float(_act.get("net_area", 0.0))
+            _err = float(
+                _act.get("net_area_err", np.sqrt(max(abs(_net), 1.0)))
+            )
+            obs_peaks.append(
+                {
+                    "energy": float(_act.get("energy", 0.0)),
+                    "net_area": _net,
+                    "net_area_err": _err,
+                    "label": _name,
+                }
+            )
+        for _u in unassigned_peaks:
+            _net = float(_u.get("net_area", 0.0))
+            _err = float(
+                _u.get("net_area_err", np.sqrt(max(abs(_net), 1.0)))
+            )
+            obs_peaks.append(
+                {
+                    "energy": float(_u.get("energy", 0.0)),
+                    "net_area": _net,
+                    "net_area_err": _err,
+                    "label": None,
+                }
+            )
+        _solver_isotopes = [
+            iso for iso in active_isotopes if iso in gamma_table
+        ]
+        # also include isotopes present in the fit but perhaps not in the
+        # search list (e.g. auto-identified or natural background candidates)
+        for _name in activities:
+            _iso = "_".join(_name.split("_")[:-1])
+            if _iso in gamma_table and _iso not in _solver_isotopes:
+                _solver_isotopes.append(_iso)
+        _bg_E = sig_energies if bg_scaled is not None else None
+        _bg_C = bg_scaled if bg_scaled is not None else None
+        hypothesis_result = solve_isotope_hypotheses(
+            obs_peaks,
+            _solver_isotopes,
+            gamma_table,
+            eff_func,
+            sig_live,
+            energy_range=(float(np.min(sig_energies)), float(np.max(sig_energies))),
+            spatial_cfg=spatial_cfg_applied,
+            spatial_size=spatial_size_applied,
+            spatial_distance=float(distance) if spatial_cfg_applied is not None else None,
+            spatial_offset=spatial_offset_applied,
+            background_energies=_bg_E,
+            background_counts=_bg_C,
+            spectrum_energies=sig_energies,
+            net_counts=net_counts,
+            spectrum_err=net_counts_err,
+        )
+
     # Per-isotope activity summary and regulatory check (needed for the HTML report)
     regulatory_backend = cfg.get("regulatory", {}).get("backend", "strlschv_de")
     strl_results = {}
@@ -1172,42 +1457,321 @@ def analyse_measurement(
     iso_activity_filtered = {}
     iso_dose_filtered = {}
     if has_efficiency and activities:
-        # Filter to passed peaks. Natural-background lines (214Bi, 214Pb, 208Tl,
-        # annihilation, ...) are background indicators, not sample isotopes, and
-        # have no gamma-table probability for activity quantification.
         natural_bg = cfg.get("isotopes", {}).get(
             "natural_background", NATURAL_BACKGROUND
         )
         natural_bases = {k.rsplit("_", 1)[0] for k in natural_bg}
-        for name, act_info in activities.items():
-            q = act_info.get("quality", {})
-            if not q.get("pass", False):
-                continue
-            iso = "_".join(name.split("_")[:-1])
-            if iso in natural_bases:
-                continue
-            if iso not in iso_activity_filtered:
+
+        hyp_acts = (hypothesis_result or {}).get("activities") or {}
+        used_hypothesis = bool(hyp_acts)
+        if used_hypothesis:
+            for iso, hinfo in sorted(hyp_acts.items()):
+                if not hinfo.get("significant", False):
+                    continue
+                if float(hinfo.get("activity", 0.0)) <= 0:
+                    continue
+                # Observed lines of this isotope from passed peak fits
+                lines = [
+                    name
+                    for name, act_info in activities.items()
+                    if "_".join(name.split("_")[:-1]) == iso
+                    and act_info.get("quality", {}).get("pass", False)
+                    and iso not in natural_bases
+                ]
+                if iso in natural_bases or not lines:
+                    continue
+                coeff = 0.0
+                for name in lines:
+                    a_line = float(activities[name].get("activity", 0.0))
+                    if a_line > 0:
+                        coeff += float(dose_rates.get(name, 0.0)) / a_line
                 iso_activity_filtered[iso] = {
-                    "activity": 0.0,
-                    "activity_err_sq": 0.0,
-                    "lines": [],
+                    "activity": float(hinfo["activity"]),
+                    "activity_err": float(
+                        hinfo.get("activity_err", 0.0)
+                        if np.isfinite(hinfo.get("activity_err", 0.0))
+                        else 0.0
+                    ),
+                    "lines": lines,
                 }
-                iso_dose_filtered[iso] = 0.0
-            iso_activity_filtered[iso]["activity"] += act_info["activity"]
-            iso_activity_filtered[iso]["activity_err_sq"] += (
-                act_info["activity_err"] ** 2
-            )
-            iso_activity_filtered[iso]["lines"].append(name)
-            iso_dose_filtered[iso] += dose_rates.get(name, 0.0)
-        for iso in iso_activity_filtered:
-            iso_activity_filtered[iso]["activity_err"] = float(
-                np.sqrt(iso_activity_filtered[iso]["activity_err_sq"])
-            )
+                iso_dose_filtered[iso] = float(hinfo["activity"]) * coeff
+
+            # Peaks fitted under an isotope rejected by the global hypothesis
+            # fit are demoted to unassigned peaks instead of remaining in the
+            # isotope/peak tables.
+            accepted_isos = set(iso_activity_filtered)
+            for _name in list(found_peaks.keys()):
+                _iso = "_".join(_name.split("_")[:-1])
+                if _iso in accepted_isos or _iso in natural_bases:
+                    continue
+                _pk = found_peaks.pop(_name, None)
+                _act_info = activities.pop(_name, None)
+                dose_rates.pop(_name, None)
+                if _act_info is None:
+                    continue
+                _mu = float(_act_info.get("energy", 0.0))
+                if any(abs(float(u.get("energy", 0.0)) - _mu) < 0.5 for u in unassigned_peaks):
+                    continue
+                _sigma_val = (
+                    abs(float(_pk["peak_fit"]["popt"][1]))
+                    if _pk is not None else 0.3
+                )
+                _height_val = (
+                    float(_pk["peak_fit"]["popt"][-1])
+                    if _pk is not None else 0.0
+                )
+                _energy_val = round(_mu, 2)
+                _bkg_popt = (
+                    _pk.get("background", {}).get("popt", [0.0, 0.0])
+                    if _pk is not None else [0.0, 0.0]
+                )
+                _bkg_slope = float(_bkg_popt[0])
+                _bkg_level = float(_bkg_slope * _energy_val + _bkg_popt[1])
+                _int_lims = (
+                    _pk.get("peak_fit", {}).get(
+                        "int_lims", (_mu - 3 * _sigma_val, _mu + 3 * _sigma_val)
+                    )
+                    if _pk is not None else (_mu - 3 * _sigma_val, _mu + 3 * _sigma_val)
+                )
+                _chi2_val = float(
+                    _act_info.get(
+                        "chi2_red",
+                        (_pk or {}).get("peak_fit", {}).get("chi2_red", 0.0),
+                    )
+                )
+                unassigned_peaks.append(
+                    {
+                        "energy": _energy_val,
+                        "sigma": round(_sigma_val, 3),
+                        "height": round(_height_val, 1),
+                        "net_area": round(float(_act_info.get("net_area", 0.0)), 1),
+                        "net_area_err": round(float(_act_info.get("net_area_err", 0.0)), 1),
+                        "significance": round(float(_act_info.get("significance", 0.0)), 1),
+                        "sigma_at_bound": bool(_act_info.get("sigma_at_bound", False)),
+                        "chi2_red": round(_chi2_val, 2),
+                        "int_lims": [round(float(_int_lims[0]), 2), round(float(_int_lims[1]), 2)],
+                        "bkg_slope": round(_bkg_slope, 8),
+                        "bkg_level": round(_bkg_level, 3),
+                        "candidates": [],
+                    }
+                )
+
+        if not iso_activity_filtered:
+            # Fallback / no efficiency-independent path: weighted mean of
+            # per-line activities.
+            _agg = {}
+            for name, act_info in activities.items():
+                q = act_info.get("quality", {})
+                if not q.get("pass", False):
+                    continue
+                iso = "_".join(name.split("_")[:-1])
+                if iso in natural_bases:
+                    continue
+                if iso not in _agg:
+                    _agg[iso] = {
+                        "sum_w": 0.0,
+                        "sum_wx": 0.0,
+                        "dose_coeff": 0.0,
+                        "lines": [],
+                    }
+                _act = float(act_info["activity"])
+                _err = float(act_info.get("activity_err", 0.0) or 0.0)
+                _w = 1.0 / (_err * _err) if (_err > 0 and np.isfinite(_err)) else 1.0
+                _agg[iso]["sum_w"] += _w
+                _agg[iso]["sum_wx"] += _w * _act
+                if _act > 0:
+                    _agg[iso]["dose_coeff"] += dose_rates.get(name, 0.0) / _act
+                _agg[iso]["lines"].append(name)
+            for iso, _d in _agg.items():
+                _sw = _d["sum_w"]
+                _act = float(_d["sum_wx"] / _sw) if _sw > 0 else 0.0
+                _err = float(np.sqrt(1.0 / _sw)) if _sw > 0 else 0.0
+                iso_activity_filtered[iso] = {
+                    "activity": _act,
+                    "activity_err": _err,
+                    "lines": _d["lines"],
+                }
+                iso_dose_filtered[iso] = _act * _d.get("dose_coeff", 0.0)
 
         if regulatory_backend == "strlschv_de":
             strl_results, sum_bg_ratio = check_strlschv(
                 iso_activity_filtered, mass
             )
+
+    # Retry fitting expected lines of accepted isotopes that are missing but
+    # have a significant predicted peak (based on the global hypothesis
+    # activity).  This can recover weak peaks that the first peak-finding pass
+    # missed.
+    retried_peaks = []
+    retry_attempted_keys = set()
+    if has_efficiency and activities and iso_activity_filtered:
+        fit_cfg = cfg.get("fitting", {})
+        _tol_min = cfg.get("auto_identify", {}).get("match_tolerance_keV", 0.8)
+        _tol_frac = cfg.get("auto_identify", {}).get("match_tolerance_frac", 0.0008)
+        _mu_tol_cfg = float(fit_cfg.get("mu_tolerance_keV", 3.0))
+        _sigma_k = float(fit_cfg.get("sigma_keV", 0.65))
+        _retry_height_sig = float(fit_cfg.get("retry_height_significance", 2.0))
+        _retry_exp_sig = float(fit_cfg.get("retry_expected_sigma", 3.0))
+        _retry_mu_tol = float(fit_cfg.get("retry_mu_tolerance_keV", min(_mu_tol_cfg, 2.0)))
+        E_arr_r = np.asarray(sig_energies, dtype=float)
+        net_r = np.asarray(net_counts, dtype=float)
+        yerr_r = np.asarray(net_counts_err, dtype=float)
+        e_min_r = float(np.min(E_arr_r)) if E_arr_r.size else 0.0
+        e_max_r = float(np.max(E_arr_r)) if E_arr_r.size else 3000.0
+        fitted_energies_r = []
+        fitted_sigmas_r = []
+        for _pk in found_peaks.values():
+            try:
+                fitted_energies_r.append(float(_pk["peak_fit"]["popt"][0]))
+                fitted_sigmas_r.append(abs(float(_pk["peak_fit"]["popt"][1])))
+            except (KeyError, IndexError, TypeError, ValueError):
+                pass
+        shared_keys_r = set()
+        for _pk in found_peaks.values():
+            for _sh in _pk.get("shared_lines", []) or []:
+                shared_keys_r.add(_sh)
+        unassigned_energies_r = [float(u.get("energy", 0.0)) for u in unassigned_peaks]
+        hidden_energies_r = []
+        for _h in hidden_background_peaks:
+            if isinstance(_h, dict):
+                try:
+                    hidden_energies_r.append(float(_h.get("energy", 0.0)))
+                except (TypeError, ValueError):
+                    pass
+
+        for _iso, _info in sorted(iso_activity_filtered.items()):
+            if _iso in natural_bases:
+                continue
+            _act_iso = float(_info.get("activity", 0.0))
+            if _act_iso <= 0:
+                continue
+            _entry = gamma_table.get(_iso) or {}
+            for _E_l, _p_l, _key in _entry.get("lines", []):
+                try:
+                    _Ef = float(_E_l)
+                    _pf = float(_p_l)
+                except (TypeError, ValueError):
+                    continue
+                if _pf <= 0 or _key in found_peaks or _key in shared_keys_r:
+                    continue
+                if not (e_min_r <= _Ef <= e_max_r):
+                    continue
+                _tol = max(_tol_min, _tol_frac * _Ef)
+                # skip lines already covered by fitted/unassigned/hidden peaks
+                _covered = False
+                for _mu_f, _sig_f in zip(fitted_energies_r, fitted_sigmas_r):
+                    if abs(_mu_f - _Ef) <= max(_tol, 2.0 * _sig_f):
+                        _covered = True
+                        break
+                if _covered:
+                    continue
+                if any(abs(_e_u - _Ef) <= _tol for _e_u in unassigned_energies_r):
+                    continue
+                if any(abs(_e_h - _Ef) <= _tol for _e_h in hidden_energies_r):
+                    continue
+                try:
+                    _eff = float(eff_func(_Ef))
+                except Exception:
+                    _eff = 0.0
+                if not np.isfinite(_eff) or _eff <= 0:
+                    continue
+                _g = 1.0
+                if spatial_cfg_applied is not None and spatial_size_applied is not None:
+                    try:
+                        _g = float(
+                            rectangle_factor_from_config(
+                                spatial_cfg_applied,
+                                spatial_size_applied[0],
+                                spatial_size_applied[1],
+                                float(distance),
+                                energy=_Ef,
+                                u0=spatial_offset_applied[0],
+                                v0=spatial_offset_applied[1],
+                            )
+                        )
+                    except Exception:
+                        _g = 1.0
+                _expected_counts = _act_iso * _pf * _eff * float(sig_live) * _g
+                # detection-limit estimate from the scaled background spectrum
+                _bg_win = 1.0
+                if bg_scaled is not None:
+                    _m_bg = np.abs(E_arr_r - _Ef) <= 2.0
+                    if np.any(_m_bg):
+                        _bg_win = max(float(np.sum(bg_scaled[_m_bg])), 1.0)
+                else:
+                    _m_bg = np.abs(E_arr_r - _Ef) <= 2.0
+                    if np.any(_m_bg):
+                        _bg_win = max(float(np.median(net_r[_m_bg])) * max(int(_m_bg.sum()), 1), 1.0)
+                _det_threshold = max(5.0, _retry_exp_sig * np.sqrt(_bg_win))
+                if _expected_counts < _det_threshold:
+                    continue
+                # Attempt a fit at the expected line energy.
+                retry_attempted_keys.add(_key)
+                _j = int(np.argmin(np.abs(E_arr_r - _Ef)))
+                _bkg_est = float(bkg_vals[_j]) if _j < len(bkg_vals) else 0.0
+                _res = fit_peak(
+                    E_arr_r,
+                    net_r,
+                    _Ef,
+                    _sigma_k,
+                    _bkg_est,
+                    yerr=yerr_r,
+                    mu_tol=_retry_mu_tol,
+                )
+                if _res is None:
+                    continue
+                _mu_fit = float(_res["popt"][0])
+                _sig_fit = abs(float(_res["popt"][1]))
+                _h_fit = float(_res["popt"][-1])
+                if abs(_mu_fit - _Ef) > max(_retry_mu_tol, _tol):
+                    continue
+                _bp = _res.get("background", {}).get("popt", [0.0, 0.0])
+                _lvl = float(_bp[0] * _mu_fit + _bp[1])
+                if _h_fit <= _retry_height_sig * np.sqrt(max(_lvl, _bkg_est, 1.0)):
+                    continue
+                # do not add a duplicate of an existing physical peak
+                _is_dup = False
+                for _mu_f, _sig_f in zip(fitted_energies_r, fitted_sigmas_r):
+                    if abs(_mu_f - _mu_fit) <= max(0.5, 0.5 * (_sig_f + _sig_fit)):
+                        _is_dup = True
+                        break
+                if _is_dup:
+                    continue
+                found_peaks[_key] = {
+                    "peak_fit": _res,
+                    "background": _res["background"],
+                    "shared_lines": [_key],
+                }
+                fitted_energies_r.append(_mu_fit)
+                fitted_sigmas_r.append(_sig_fit)
+                try:
+                    _new_act, _new_dose, _, _ = calculate_activity_and_dose(
+                        {_key: found_peaks[_key]},
+                        eff_func,
+                        sig_live,
+                        distance,
+                        counts=net_counts,
+                        energies=sig_energies,
+                    )
+                except Exception:
+                    found_peaks.pop(_key, None)
+                    continue
+                if spatial_correction is not None:
+                    _corr = 1.0 / _g if _g > 0 else 1.0
+                    if _key in _new_act:
+                        _new_act[_key]["activity"] = float(_new_act[_key].get("activity", 0.0)) * _corr
+                        _new_act[_key]["activity_err"] = float(_new_act[_key].get("activity_err", 0.0)) * _corr
+                        _new_act[_key]["spatial_factor"] = _corr
+                        _new_act[_key]["spatial_G"] = _g
+                    if _key in _new_dose:
+                        _new_dose[_key] = float(_new_dose[_key]) * _corr
+                activities.update(_new_act)
+                dose_rates.update(_new_dose)
+                _info["lines"].append(_key)
+                if _key in _new_act and float(_new_act[_key].get("activity", 0.0)) > 0:
+                    _coeff_line = float(_new_dose.get(_key, 0.0)) / float(_new_act[_key]["activity"])
+                    iso_dose_filtered[_iso] = float(iso_dose_filtered.get(_iso, 0.0)) + _act_iso * _coeff_line
+                retried_peaks.append(_key)
 
     gamma_table = _load_full_gamma_table()
     iso_summary = []
@@ -1224,6 +1788,144 @@ def analyse_measurement(
                 "lines": info["lines"],
             }
         )
+
+    # Expected gamma lines of identified (contributing) isotopes, with status
+    # observed / failed / background / unassigned / missing.
+    rep_el_cfg = cfg.get("report", {}).get("expected_lines", {})
+    if not isinstance(rep_el_cfg, dict):
+        rep_el_cfg = {}
+    min_rel_prob = float(rep_el_cfg.get("min_relative_probability", 0.05))
+    tol_min = cfg.get("auto_identify", {}).get("match_tolerance_keV", 0.8)
+    tol_frac = cfg.get("auto_identify", {}).get("match_tolerance_frac", 0.0008)
+    E_range = np.asarray(sig_energies, dtype=float)
+    e_min_meas = float(np.min(E_range)) if E_range.size else 0.0
+    e_max_meas = float(np.max(E_range)) if E_range.size else 3000.0
+    fitted_peak_energies = []
+    fitted_peak_sigma = {}
+    shared_line_map = {}
+    for _pk_name, _pk in found_peaks.items():
+        try:
+            _pk_mu = float(_pk["peak_fit"]["popt"][0])
+            _pk_sigma = abs(float(_pk["peak_fit"]["popt"][1]))
+            fitted_peak_energies.append((_pk_name, _pk_mu))
+            fitted_peak_sigma[_pk_name] = _pk_sigma
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+        for _shared in _pk.get("shared_lines", []) or []:
+            if _shared != _pk_name:
+                shared_line_map[_shared] = _pk_name
+    hidden_peak_energies = []
+    for _h in hidden_background_peaks:
+        if isinstance(_h, dict):
+            try:
+                hidden_peak_energies.append(
+                    (_h.get("name"), float(_h.get("energy", 0.0)))
+                )
+            except (TypeError, ValueError):
+                pass
+    unassigned_peak_energies = []
+    for _u in unassigned_peaks:
+        try:
+            unassigned_peak_energies.append(float(_u.get("energy", 0.0)))
+        except (TypeError, ValueError):
+            pass
+
+    expected_lines = []
+    for iso in sorted(iso_activity_filtered):
+        entry = gamma_table.get(iso)
+        if not entry:
+            continue
+        _iso_info = iso_activity_filtered.get(iso, {})
+        iso_activity = float(_iso_info.get("activity", 0.0))
+        iso_activity_err = float(_iso_info.get("activity_err", 0.0))
+        lines = []
+        for _e, _p, _key in entry.get("lines", []):
+            try:
+                _ef = float(_e)
+                _pf = float(_p)
+            except (TypeError, ValueError):
+                continue
+            if _pf > 0 and e_min_meas <= _ef <= e_max_meas:
+                lines.append((_ef, _pf, _key))
+        if not lines:
+            continue
+        pmax = max(_p for _, _p, _ in lines)
+        if pmax <= 0:
+            continue
+        for energy, prob, key in sorted(lines, key=lambda x: -x[1]):
+            tol = max(tol_min, tol_frac * energy)
+            status = "missing"
+            observed_peak = None
+            if key in found_peaks:
+                q = activities.get(key, {}).get("quality", {})
+                status = "observed" if q.get("pass", False) else "failed"
+                observed_peak = key
+            elif key in shared_line_map:
+                status = "blended"
+                observed_peak = shared_line_map[key]
+            else:
+                match = next(
+                    (
+                        n
+                        for n, e in fitted_peak_energies
+                        if abs(e - energy)
+                        <= max(tol, 2.0 * fitted_peak_sigma.get(n, 0.0))
+                    ),
+                    None,
+                )
+                if match is not None:
+                    status = "blended"
+                    observed_peak = match
+                else:
+                    hidden_match = next(
+                        (n for n, e in hidden_peak_energies if abs(e - energy) <= tol),
+                        None,
+                    )
+                    if hidden_match is not None or key in {
+                        n for n, _ in hidden_peak_energies
+                    }:
+                        status = "background"
+                        observed_peak = hidden_match or key
+                    elif any(abs(e - energy) <= tol for e in unassigned_peak_energies):
+                        status = "unassigned"
+            _line_act = activities.get(key) if key in found_peaks else None
+            observed_activity = None
+            observed_activity_err = None
+            if _line_act is not None:
+                try:
+                    observed_activity = float(_line_act.get("activity", 0.0))
+                    observed_activity_err = float(_line_act.get("activity_err", 0.0))
+                except (TypeError, ValueError):
+                    observed_activity = None
+                    observed_activity_err = None
+            # Activity in this particular gamma peak = isotope activity
+            # multiplied by the line's branching probability.
+            if observed_activity is not None:
+                observed_activity = observed_activity * prob
+                observed_activity_err = (
+                    observed_activity_err * prob
+                    if observed_activity_err is not None else None
+                )
+            expected_activity = iso_activity * prob
+            expected_activity_err = iso_activity_err * prob
+            if prob < min_rel_prob * pmax and status == "missing":
+                continue
+            expected_lines.append(
+                {
+                    "isotope": iso,
+                    "key": key,
+                    "energy": round(energy, 2),
+                    "probability": round(prob, 5),
+                    "relative_probability": round(prob / pmax, 3),
+                    "status": status,
+                    "observed_peak": observed_peak,
+                    "observed_activity": observed_activity,
+                    "observed_activity_err": observed_activity_err,
+                    "expected_activity": expected_activity,
+                    "expected_activity_err": expected_activity_err,
+                    "retry_attempted": bool(key in retry_attempted_keys),
+                }
+            )
 
     strl_rows = []
     strl_unlisted = False
@@ -1303,6 +2005,10 @@ def analyse_measurement(
         "hidden_peaks": hidden_background_peaks,
         "auto_identified_isotopes": auto_identified_isotopes,
         "regulatory_backend": regulatory_backend,
+        "spatial_correction": spatial_correction,
+        "expected_lines": expected_lines,
+        "expected_lines_min_relative_probability": min_rel_prob,
+        "retried_peaks": retried_peaks,
     }
 
     # Generate report
@@ -1359,4 +2065,10 @@ def analyse_measurement(
         "output_dir": output_dir,
         "strl_results": strl_results,
         "sum_bg_ratio": sum_bg_ratio,
+        "spatial_correction": spatial_correction,
+        "expected_lines": expected_lines,
+        "retried_peaks": retried_peaks,
+        "iso_activity": iso_activity_filtered,
+        "iso_dose": iso_dose_filtered,
+        "hypothesis_result": hypothesis_result,
     }
