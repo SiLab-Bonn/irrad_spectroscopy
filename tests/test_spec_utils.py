@@ -263,3 +263,131 @@ $DATA:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestFolderMetadata:
+    """Tests for metadata.yaml reading/creation from GammaVision gxml."""
+
+    GXML = """<?xml version="1.0" encoding="utf-8"?>
+<BGAMMA>
+  <MEASUREMENT><START>2025-11-05T14:02:29</START><STOP>2025-11-06T14:43:30</STOP></MEASUREMENT>
+  <EXPSETUP><SAM2DET>2.000000E+001</SAM2DET></EXPSETUP>
+  <SAMPLE>1 1.000000E+000 3.000000E+001</SAMPLE>
+  <SAMPLE>
+    <ID>152Eu</ID>
+    <DATE>2025-11-07T00:00:00</DATE>
+    <DENSITY>4.500000E+000 0.000000E+000</DENSITY>
+    <VOLUME UNIT="0">1.000000E+002 0.000000E+000</VOLUME>
+    <MASS UNIT="1">4.500000E+002 0.000000E+000</MASS>
+    <MATERIAL NAME="unknown"><COMPOSITION>unknown 100%</COMPOSITION></MATERIAL>
+  </SAMPLE>
+</BGAMMA>
+"""
+
+    def _make(self, tmp_path, gxml_text=None):
+        spe = tmp_path / "HZ-1_D1_20cm.Spe"
+        spe.write_text("$DATE_MEA:\n11/05/2025 14:02:29\n$DATA:\n0 100\n")
+        if gxml_text is not None:
+            (tmp_path / "HZ-1_D1_20cm.gxml").write_text(gxml_text)
+        return spe
+
+    def test_creates_metadata_yaml_from_gxml(self, tmp_path):
+        import yaml
+        from irrad_spectroscopy.spec_utils import read_sample_mass
+
+        spe = self._make(tmp_path, self.GXML)
+        mass, source = read_sample_mass(spe)
+        assert mass == 450.0
+        assert "metadata.yaml (created from HZ-1_D1_20cm.gxml)" == source
+        meta_path = tmp_path / "metadata.yaml"
+        assert meta_path.exists()
+        data = yaml.safe_load(meta_path.read_text())
+        assert data["mass_g"] == 450.0
+        assert data["distance_cm"] == 20.0
+        assert data["sample_id"] == "152Eu"
+        assert data["material"] == "unknown"
+        assert data["volume_cm3"] == 100.0
+        assert data["density_g_cm3"] == 4.5
+        # Values already present in the .Spe file are not duplicated
+        text = meta_path.read_text()
+        assert "START" not in text and "measurement_date" not in text
+
+    def test_metadata_yaml_takes_precedence(self, tmp_path):
+        import yaml
+        from irrad_spectroscopy.spec_utils import read_sample_mass, read_sample_distance
+
+        spe = self._make(tmp_path, self.GXML)
+        (tmp_path / "metadata.yaml").write_text(
+            yaml.safe_dump({"mass_g": 123.0, "distance_cm": 7.5})
+        )
+        mass, source = read_sample_mass(spe)
+        assert mass == 123.0
+        assert source == "metadata.yaml"
+        dist, dsource = read_sample_distance(spe)
+        assert dist == 7.5
+        assert dsource == "metadata.yaml"
+
+    def test_distance_read_from_gxml_when_yaml_missing(self, tmp_path):
+        from irrad_spectroscopy.spec_utils import read_sample_distance
+
+        spe = self._make(tmp_path, self.GXML)
+        dist, source = read_sample_distance(spe)
+        assert dist == 20.0
+        assert "metadata.yaml (created from HZ-1_D1_20cm.gxml)" == source
+
+    def test_multi_spectra_metadata_mapping(self, tmp_path):
+        import yaml
+        from irrad_spectroscopy.spec_utils import read_sample_mass, read_sample_distance
+
+        for stem, mass, dist in [("A_D1_20cm", 10.0, 20.0), ("B_D1_30cm", 25.0, 30.0)]:
+            spe = tmp_path / f"{stem}.Spe"
+            spe.write_text("$DATA:\n0 100\n")
+            gxml = self.GXML.replace("4.500000E+002", f"{mass:.6E}").replace(
+                "2.000000E+001", f"{dist:.6E}"
+            )
+            (tmp_path / f"{stem}.gxml").write_text(gxml)
+        mass_a, _ = read_sample_mass(tmp_path / "A_D1_20cm.Spe")
+        mass_b, _ = read_sample_mass(tmp_path / "B_D1_30cm.Spe")
+        assert (mass_a, mass_b) == (10.0, 25.0)
+        dist_a, _ = read_sample_distance(tmp_path / "A_D1_20cm.Spe")
+        dist_b, _ = read_sample_distance(tmp_path / "B_D1_30cm.Spe")
+        assert (dist_a, dist_b) == (20.0, 30.0)
+        data = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+        assert set(data["spectra"]) == {"A_D1_20cm", "B_D1_30cm"}
+
+
+class TestBackgroundAndSignalSelection:
+    """Regression tests for background/signal file selection."""
+
+    def test_calibration_file_not_selected_as_signal(self, tmp_path):
+        calib = tmp_path / "Calib-260508-Eu152P_D1-30cm.Spe"
+        calib.write_text("$MEAS_TIM:\n1200.0 1300.0\n$DATA:\n0 100\n" + "1\n" * 200)
+        sample = tmp_path / "HC-260512-01-MG-S_D1_25cm.Spe"
+        sample.write_text("$MEAS_TIM:\n84921.0 85000.0\n$DATA:\n0 100\n")
+        signal, background = find_spe_files(tmp_path)
+        assert signal == sample
+        assert background is None
+
+    def test_prefers_earlier_background(self, tmp_path):
+        from irrad_spectroscopy.spec_utils import find_background_near
+
+        meas = tmp_path / "meas"
+        meas.mkdir()
+        signal = meas / "sample_D5.Spe"
+        signal.write_text(
+            "$DATE_MEA:\n01/10/2099 12:00:00\n$MEAS_TIM:\n100.0 100.0\n$DATA:\n0 100\n"
+        )
+        bg_dir = tmp_path / "Untergrund" / "D5"
+        bg_dir.mkdir(parents=True)
+        earlier = bg_dir / "Untergrund-2099-01-05_D5.Spe"
+        earlier.write_text(
+            "$DATE_MEA:\n01/05/2099 12:00:00\n$MEAS_TIM:\n100.0 100.0\n$DATA:\n0 100\n"
+        )
+        later = bg_dir / "Untergrund-2099-01-11_D5.Spe"
+        later.write_text(
+            "$DATE_MEA:\n01/11/2099 12:00:00\n$MEAS_TIM:\n100.0 100.0\n$DATA:\n0 100\n"
+        )
+        bg, delta, info = find_background_near(signal)
+        assert bg == earlier
+        assert delta < 0
+        assert "from Untergrund/D5" in info

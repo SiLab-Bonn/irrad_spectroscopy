@@ -123,6 +123,39 @@ def get_measurement_date(spe_path):
     return None
 
 
+def _spe_live_time(spe_path):
+    """Read the live time in seconds from a .Spe header, or None."""
+    try:
+        with open(spe_path, "rb") as f:
+            for _ in range(50):
+                line = f.readline().decode("ascii", errors="ignore").strip()
+                if line.startswith("$MEAS_TIM:"):
+                    parts = f.readline().decode("ascii", errors="ignore").split()
+                    if parts:
+                        try:
+                            return float(parts[0])
+                        except ValueError:
+                            return None
+                    return None
+    except OSError:
+        return None
+    return None
+
+
+def get_calibration_date(calibration_path):
+    """Return the calibration date encoded in its parent folder, if known."""
+    if calibration_path is None:
+        return None
+    for part in (Path(calibration_path).parent.name, Path(calibration_path).stem):
+        match = re.search(r"Calib-(\d{6})", part)
+        if match:
+            try:
+                return datetime.datetime.strptime(match.group(1), "%y%m%d")
+            except ValueError:
+                continue
+    return None
+
+
 def find_best_calibration(calib_dir, detector, measurement_date):
     """Find best calibration for a detector, closest to measurement date.
 
@@ -155,13 +188,8 @@ def find_best_calibration(calib_dir, detector, measurement_date):
             continue
 
         # Parse date from folder name (e.g. Calib-260123-D1_30cm)
-        m = re.search(r"Calib-(\d{6})", cal_dir.name)
-        if not m:
-            continue
-        yymmdd = m.group(1)
-        try:
-            cal_date = datetime.datetime.strptime(yymmdd, "%y%m%d")
-        except ValueError:
+        cal_date = get_calibration_date(cal_dir)
+        if cal_date is None:
             continue
 
         # Find gcal and geff files in this directory
@@ -289,7 +317,8 @@ def find_background_near(signal_path, search_roots=None, max_parent_levels=3,
     max_parent_levels : int
         How many parent directories above the signal folder to scan.
     prefer_earlier : bool
-        On a tie, prefer a background measured before the signal.
+        If True and at least one matching background was measured before the
+        signal, choose the closest earlier background instead of a later one.
 
     Returns
     -------
@@ -383,7 +412,20 @@ def find_background_near(signal_path, search_roots=None, max_parent_levels=3,
         scored.append((0 if det_match else 1,) + sort_key + (delta, cand, label))
 
     scored.sort(key=lambda t: (t[0], t[1], t[2]))
-    _, _, _, delta, best, label = scored[0]
+    # Keep the best detector match (and known dates when available).
+    best_det = min(s[0] for s in scored)
+    pool = [s for s in scored if s[0] == best_det]
+    dated = [s for s in pool if s[1] == 0.0]
+    if dated:
+        pool = dated
+    # Prefer a background measured before the signal when one is available;
+    # otherwise fall back to the closest later background.
+    if prefer_earlier:
+        earlier = [s for s in pool if s[3] is not None and s[3] <= 0]
+        if earlier:
+            pool = earlier
+    pool.sort(key=lambda t: (t[1], t[2]))
+    _, _, _, delta, best, label = pool[0]
 
     if delta is None:
         info = f"from {label}, date unknown"
@@ -450,21 +492,36 @@ def find_spe_files(folder):
             ["untergrund", "bg", "background", "hintergrund"],
         )
     ]
+    calib_keywords = [
+        k.lower() for k in get_config().get("paths", {}).get(
+            "calibration_keywords",
+            ["calib", "calibration", "eich"],
+        )
+    ]
     signal_files = []
     background_files = []
+    calibration_files = []
 
     for f in spe_files:
         name_lower = f.stem.lower()
         if any(kw in name_lower for kw in bg_keywords):
             background_files.append(f)
+        elif any(kw in name_lower for kw in calib_keywords):
+            calibration_files.append(f)
         else:
             signal_files.append(f)
 
-    # Pick signal: prefer largest file (longest measurement)
-    if not signal_files:
-        signal_files = spe_files
-
-    signal = max(signal_files, key=lambda f: f.stat().st_size)
+    # Pick signal: exclude calibration/background files first, then prefer the
+    # longest live time from the .Spe header (file size is only a fallback, as
+    # a short calibration spectrum can be slightly larger than a long sample).
+    candidates = signal_files or calibration_files or spe_files
+    signal = max(
+        candidates,
+        key=lambda f: (
+            _spe_live_time(f) if _spe_live_time(f) is not None else -1.0,
+            f.stat().st_size,
+        ),
+    )
 
     # Pick background: prefer the one matching detector
     background = None
@@ -1055,23 +1112,227 @@ def download_strlschv_table(outfile=None):
     return output
 
 
-def _mass_from_gxml(gxml_path):
-    """Extract sample mass (g) from a GammaVision .gxml SAMPLE block."""
+METADATA_FILENAME = "metadata.yaml"
+
+_GXML_NUMBER = r"([0-9]*\.?[0-9]+(?:[Ee][+-]?\d+)?)"
+
+
+def _gxml_metadata(gxml_path):
+    """Extract sample/geometry metadata from a GammaVision .gxml file.
+
+    Only values that are not already stored in the .Spe file are collected
+    (sample mass, sample-to-detector distance, sample identity and material
+    data).  Measurement dates, live times and the spectrum itself are not
+    duplicated.
+    """
     try:
         text = Path(gxml_path).read_text(errors="ignore")
     except OSError:
-        return None
-    blocks = re.findall(r"<SAMPLE>\s*\n(.*?)</SAMPLE>", text, re.S)
+        return {}
+
+    meta = {}
+    blocks = re.findall(r"<SAMPLE>\s*(.*?)</SAMPLE>", text, re.S)
     for block in reversed(blocks):
-        m = re.search(r"<MASS[^>]*>\s*([0-9]*\.?[0-9]+(?:[Ee][+-]?\d+)?)", block)
+        if "<MASS" not in block and "<ID" not in block:
+            continue
+        m = re.search(r"<MASS[^>]*>\s*" + _GXML_NUMBER, block)
         if m:
             try:
                 value = float(m.group(1))
             except ValueError:
-                continue
-            if value > 0:
-                return value
+                value = None
+            if value is not None and value > 0:
+                meta["mass_g"] = value
+        m = re.search(r"<ID>\s*([^<]*)</ID>", block)
+        if m:
+            sample_id = m.group(1).strip()
+            if sample_id and "no sample description" not in sample_id.lower():
+                meta["sample_id"] = sample_id
+        m = re.search(r"<MATERIAL\b[^>]*\bNAME=\"([^\"]*)\"", block)
+        if m and m.group(1).strip():
+            meta["material"] = m.group(1).strip()
+        m = re.search(r"<VOLUME[^>]*>\s*" + _GXML_NUMBER, block)
+        if m:
+            try:
+                value = float(m.group(1))
+            except ValueError:
+                value = None
+            if value is not None and value > 0:
+                meta["volume_cm3"] = value
+        m = re.search(r"<DENSITY>\s*" + _GXML_NUMBER, block)
+        if m:
+            try:
+                value = float(m.group(1))
+            except ValueError:
+                value = None
+            if value is not None and value > 0:
+                meta["density_g_cm3"] = value
+        if meta:
+            break
+
+    exps = re.findall(r"<EXPSETUP>\s*(.*?)</EXPSETUP>", text, re.S)
+    for block in reversed(exps):
+        m = re.search(r"<SAM2DET>\s*" + _GXML_NUMBER, block)
+        if m:
+            try:
+                value = float(m.group(1))
+            except ValueError:
+                value = None
+            if value is not None and value > 0:
+                meta["distance_cm"] = value
+                break
+    return meta
+
+
+def _mass_from_gxml(gxml_path):
+    """Extract sample mass (g) from a GammaVision .gxml SAMPLE block."""
+    meta = _gxml_metadata(gxml_path)
+    return meta.get("mass_g")
+
+
+def _write_metadata_yaml(path, metadata, source_name=None):
+    """Write *metadata* to a metadata.yaml file with a short header."""
+    lines = [
+        "# Sample/measurement metadata for this folder.",
+        "# Values here take precedence over GammaVision .gxml/.txt/.xlsx metadata.",
+    ]
+    if source_name:
+        lines.append(f"# Generated from {source_name}; edit as needed.")
+    body = yaml.safe_dump(
+        metadata, default_flow_style=False, allow_unicode=True, sort_keys=False
+    )
+    Path(path).write_text("\n".join(lines) + "\n" + body, encoding="utf-8")
+
+
+def _read_metadata_yaml(path):
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        logger.warning("Could not read %s: %s", path, exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _metadata_mass_g(metadata):
+    for key in ("mass_g", "sample_mass_g", "mass"):
+        if key not in metadata:
+            continue
+        try:
+            value = float(metadata[key])
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
     return None
+
+
+def _metadata_distance_cm(metadata):
+    for key in ("distance_cm", "distance"):
+        if key not in metadata:
+            continue
+        try:
+            value = float(metadata[key])
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _find_matching_gxml(folder, stem):
+    """Return candidate .gxml paths matching a spectrum stem, best first."""
+    gxmls = [
+        p for p in Path(folder).glob("*.gxml")
+        if "peaksearch" not in p.name.lower()
+    ]
+    exact = [p for p in gxmls if p.stem == stem]
+    if not exact:
+        exact = [
+            p for p in gxmls
+            if stem.startswith(p.stem) or p.stem.startswith(stem)
+        ]
+    if not exact and len(gxmls) == 1:
+        exact = gxmls
+    return exact
+
+
+def _metadata_for_stem(metadata, stem):
+    """Return metadata for *stem*, expanding an optional ``spectra`` mapping."""
+    if not isinstance(metadata, dict):
+        return {}
+    spectra = metadata.get("spectra")
+    if not isinstance(spectra, dict):
+        return metadata
+    base = {k: v for k, v in metadata.items() if k != "spectra"}
+    entry = spectra.get(stem)
+    if isinstance(entry, dict):
+        base.update(entry)
+    return base
+
+
+def _build_metadata_from_gxml(folder, spe_stem):
+    """Create a metadata mapping from matching .gxml files in *folder*.
+
+    For folders with a single .Spe the mapping is flat.  When several spectra
+    share a folder, values are stored under ``spectra: {<spe_stem>: {...}}`` so
+    each spectrum keeps its own mass/distance.
+    """
+    folder = Path(folder)
+    spes = sorted(folder.glob("*.Spe"))
+    sources = []
+    if len(spes) <= 1:
+        for gxml_path in _find_matching_gxml(folder, spe_stem):
+            meta = _gxml_metadata(gxml_path)
+            if meta:
+                return meta, gxml_path.name
+        return {}, None
+    spectra = {}
+    for spe in spes:
+        for gxml_path in _find_matching_gxml(folder, spe.stem):
+            meta = _gxml_metadata(gxml_path)
+            if meta:
+                spectra[spe.stem] = meta
+                sources.append(gxml_path.name)
+                break
+    if not spectra:
+        return {}, None
+    source_name = ", ".join(sources) if len(sources) <= 3 else f"{len(sources)} .gxml files"
+    return {"spectra": spectra}, source_name
+
+
+def read_folder_metadata(spe_path):
+    """Read folder metadata, creating metadata.yaml from .gxml if absent.
+
+    Parameters
+    ----------
+    spe_path : str or Path
+        Spectrum file in the measurement folder.
+
+    Returns
+    -------
+    (dict, str or None)
+        Metadata mapping for this spectrum and a source description.
+        ``({}, None)`` if no metadata is available or metadata reading is
+        disabled in config.
+    """
+    if not get_config().get("paths", {}).get("read_mass_from_metadata", True):
+        return {}, None
+    spe_path = Path(spe_path)
+    folder = spe_path.parent
+    meta_path = folder / METADATA_FILENAME
+    source = None
+
+    if not meta_path.exists():
+        meta, source_name = _build_metadata_from_gxml(folder, spe_path.stem)
+        if meta:
+            _write_metadata_yaml(meta_path, meta, source_name)
+            source = f"{METADATA_FILENAME} (created from {source_name})"
+            return _metadata_for_stem(meta, spe_path.stem), source
+    if meta_path.exists():
+        meta = _metadata_for_stem(_read_metadata_yaml(meta_path), spe_path.stem)
+        if meta:
+            return meta, source or METADATA_FILENAME
+    return {}, None
 
 
 def _mass_from_text_report(txt_path):
@@ -1190,9 +1451,11 @@ def read_sample_mass(spe_path):
     """Try to read the sample mass in grams from metadata in the same folder.
 
     Checks, in order:
-      1. a GammaVision .gxml matching the spectrum filename (``<SAMPLE><MASS>``),
-      2. a GammaVision text report containing a ``Mass:`` entry,
-      3. an Excel sheet with a ``Masse [g]`` column.
+      1. a ``metadata.yaml`` in the measurement folder (created from a matching
+         .gxml if it does not exist yet),
+      2. a GammaVision .gxml matching the spectrum filename (``<SAMPLE><MASS>``),
+      3. a GammaVision text report containing a ``Mass:`` entry,
+      4. an Excel sheet with a ``Masse [g]`` column.
 
     Returns ``(mass_g, source_description)`` or ``(None, None)``.
     """
@@ -1200,24 +1463,20 @@ def read_sample_mass(spe_path):
         return None, None
     spe_path = Path(spe_path)
     folder = spe_path.parent
-    stem = spe_path.stem
 
-    # 1. matching gxml
-    gxmls = [p for p in folder.glob("*.gxml") if "peaksearch" not in p.name.lower()]
-    exact = [p for p in gxmls if p.stem == stem]
-    if not exact:
-        exact = [
-            p for p in gxmls
-            if stem.startswith(p.stem) or p.stem.startswith(stem)
-        ]
-    if not exact and len(gxmls) == 1:
-        exact = gxmls
-    for path in exact:
+    # 1. metadata.yaml (created from gxml when missing)
+    meta, source = read_folder_metadata(spe_path)
+    mass = _metadata_mass_g(meta) if meta else None
+    if mass is not None:
+        return mass, source
+
+    # 2. matching gxml
+    for path in _find_matching_gxml(folder, spe_path.stem):
         mass = _mass_from_gxml(path)
         if mass is not None:
             return mass, f"GammaVision gxml ({path.name})"
 
-    # 2. GammaVision text report
+    # 3. GammaVision text report
     txts = [p for p in folder.glob("*.txt") if p.name != "analysis_log.txt"]
     txts.sort(key=lambda p: 0 if "report" in p.name.lower() else 1)
     for path in txts:
@@ -1225,10 +1484,33 @@ def read_sample_mass(spe_path):
         if mass is not None:
             return mass, f"GammaVision report ({path.name})"
 
-    # 3. Excel absorption correction sheet
+    # 4. Excel absorption correction sheet
     for path in folder.glob("*.xlsx"):
         mass = _mass_from_xlsx(path)
         if mass is not None:
             return mass, f"Excel sheet ({path.name})"
 
+    return None, None
+
+
+def read_sample_distance(spe_path):
+    """Read the sample-to-detector distance (cm) from folder metadata.
+
+    Uses metadata.yaml (creating it from the matching .gxml if missing) and
+    falls back to the matching .gxml itself.
+
+    Returns ``(distance_cm, source_description)`` or ``(None, None)``.
+    """
+    if not get_config().get("paths", {}).get("read_mass_from_metadata", True):
+        return None, None
+    spe_path = Path(spe_path)
+    meta, source = read_folder_metadata(spe_path)
+    distance = _metadata_distance_cm(meta) if meta else None
+    if distance is not None:
+        return distance, source
+    for path in _find_matching_gxml(spe_path.parent, spe_path.stem):
+        meta = _gxml_metadata(path)
+        distance = _metadata_distance_cm(meta)
+        if distance is not None:
+            return distance, f"GammaVision gxml ({path.name})"
     return None, None

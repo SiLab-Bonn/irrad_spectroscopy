@@ -1,7 +1,8 @@
 # Using the Package Outside HISKP / Bonn
 
-The analysis engine is detector- and institute-independent. The built-in
-defaults are intentionally neutral; the Bonn setup is shipped as a preset.
+The CLI and Python API default to HISKP/Bonn. Select `generic` or an explicit
+site YAML to avoid inheriting Bonn detector settings, activity estimation and
+German regulatory checks. In Python, call `load_config("generic")` before analysis.
 
 ## Quick start for another site
 
@@ -89,9 +90,18 @@ Run:
 irrad-analyse-folder /data/sample_HPGe1_25cm.Spe_folder     --config my_config.yaml --distance 25 --mass 120
 ```
 
+## Reference-date warnings
+
+The analysis warns when the selected background or calibration date differs
+from the measurement date by more than `report.reference_warning_days`
+(default 30 days). Warnings appear in the CLI output, report, and summary
+overview; they do not block analysis. Date offsets are available as
+`background_delta_days`, `calibration_delta_days`, and `reference_warnings`
+in the analysis result.
+
 ## Bonn / HISKP preset
 
-The original Bonn behaviour is preserved explicitly:
+The default is equivalent to:
 
 ```bash
 irrad-analyse-folder /path/to/folder --config hiskp

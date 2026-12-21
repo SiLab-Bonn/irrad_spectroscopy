@@ -102,12 +102,65 @@ line independently:
 
 With `--auto-identify`, unassigned peaks are matched against the full gamma
 table. A candidate isotope is added to the active search list when it has:
-- a top candidate with strong confidence and sufficient corroborating co-lines,
+- strong confidence and sufficient corroborating co-lines
+  (`auto_identify.min_co_lines`),
 - line probability above `auto_identify.line_probability_min`,
 - energy above `auto_identify.min_auto_add_energy_keV`,
 - and is not already active.
 
+With `auto_identify.add_all_passing_candidates: true` (default false) the
+matcher consider **all** passing candidates of an unassigned peak, not only
+the highest-scoring one. Competing isotopes therefore survive into the
+peak-fitting retry and the global hypothesis fit (section 6), where the
+observed co-lines and the NNLS solve decide between them instead of an early
+pre-selection.
+
 The peak fitting is then re-run with the enlarged isotope list.
+
+### Single-line nuclides
+
+Naturally single-line nuclides such as **Cr-51** (320.08 keV, ~10 %), Mn-54
+(834.85 keV) or Zn-65 (1115.55 keV) have no second library line above the
+corroboration threshold, so the usual co-line corroboration can never be
+satisfied (`n_expected == 0`). Such candidates are not discarded; instead
+they receive confidence `single_line` and are auto-added only when all of the
+following hold:
+
+- the unassigned peak is significant, `significance >=`
+  `auto_identify.single_line_min_significance` (default 10.0),
+- the line probability is at least `auto_identify.single_line_probability_min`
+  (default 0.05),
+- the energy agrees tightly:
+  `|peak_energy - line_energy| <= max(single_line_tolerance_keV,
+  single_line_tolerance_frac * E)` (defaults: 0.5 keV and 0.0005).
+
+Because there is no independent co-line confirmation, these identifications
+are marked as single-line in the report (Peak Review and isotope tables) so
+they can be reviewed by eye; the tighter energy tolerance and the higher
+significance requirement (10σ vs. 4σ for corroborated candidate peaks) are
+the safeguard against misidentifying an unknown peak as, e.g., Cr-51.
+
+### Line-to-peak matching tolerance
+
+When deciding whether an expected line counts as observed, it must lie close
+to a fitted peak. The tolerance
+
+```
+min(fitting.mu_tolerance_keV,
+    max(fitting.line_match_tolerance_keV,
+        fitting.line_match_tolerance_frac * E,
+        fitting.line_match_sigma * sigma_fit))
+```
+
+(defaults: 2.0 keV, 0.001 · E, 2.0 · σ_fit) allows for calibration offsets of
+a few keV at low energy while a broad fit can widen the window. When several
+active lines fall inside the window, the line closest to the fitted centroid
+wins. Because 2.0 keV is wider than the ~0.96 keV separation between Ag-105
+319.24 and Cr-51 320.08, this tolerance alone does not reject Ag-105 if Cr-51
+is not active; that case is covered by the single-line auto-identification
+gate (which can add Cr-51) and by the global line-consistency check (which
+demotes a gross activity mismatch such as 141 kBq in one weak Ag-105 line vs
+~3 Bq from the other Ag-105 lines).
 
 ## 6. Global isotope-hypothesis fit (`hypothesis.py`)
 
@@ -133,6 +186,21 @@ unassigned) are evaluated simultaneously together with all candidate isotopes:
   normal matrix. Isotopes with `A_k < min_significance · σ(A_k)` (default 2σ)
   are rejected.
 - Peaks fitted under rejected isotopes are demoted to unassigned peaks.
+- With `hypothesis.include_candidate_pool: true` (default false; enable to test broader candidate hypotheses), plausible
+  candidate isotopes from unassigned peaks are fed into the global NNLS
+  solve even when they were not (or not yet) added to the active search list,
+  provided the peak reaches `hypothesis.candidate_min_significance`
+  (default 10.0). This extends `auto_identify.add_all_passing_candidates` to a joint
+  hypothesis test: a candidate that matches a weak peak on its own can still
+  gain support from co-lines that share peaks with other isotopes.
+- Line consistency: after the global fit, each fitted line's individual
+  activity is compared with the isotope activity from the global fit. If it
+  differs by more than `hypothesis.line_consistency_factor` (default 100.0)
+  **and** by more than `hypothesis.line_consistency_sigma` (default 5.0)
+  sigma, the line is demoted from the isotope's accepted lines (e.g. a peak
+  that is actually a blend and thus much more intense than the isotope's
+  global activity would allow). This suppresses spurious lines that would
+  otherwise be reported as `observed` for an accepted isotope.
 - Natural-background isotopes (`208_Tl`, `214_Bi`, `214_Pb`, ...) compete in
   the same fit but are filtered from the sample isotope summary; this lets
   e.g. the 583.19 keV 208Tl line share the 583 keV peak instead of forcing it
@@ -195,6 +263,9 @@ fitting:
   sigma_bounds_keV: [0.3, 2.5]
   mu_tolerance_keV: 3.0
   mu_tolerance_fit_keV: 1.5
+  line_match_tolerance_keV: 2.0
+  line_match_tolerance_frac: 0.001
+  line_match_sigma: 2.0
   peak_search_keV: 3.0
   fit_half_sigma: 8.0
   fit_half_min_keV: 10.0
@@ -208,6 +279,25 @@ fitting:
     ratio_min: 0.15
     ratio_max: 5.0
     significance_min: 2.0
+auto_identify:
+  min_significance: 4.0
+  min_energy_keV: 20.0
+  match_tolerance_keV: 0.8
+  match_tolerance_frac: 0.0008
+  line_probability_min: 0.05
+  min_auto_add_energy_keV: 100.0
+  min_co_lines: 2
+  max_candidates: 5
+  single_line_tolerance_keV: 0.5
+  single_line_tolerance_frac: 0.0005
+  single_line_probability_min: 0.05
+  single_line_min_significance: 10.0
+  add_all_passing_candidates: false
+hypothesis:
+  include_candidate_pool: false
+  candidate_min_significance: 10.0
+  line_consistency_factor: 100.0
+  line_consistency_sigma: 5.0
 report:
   expected_lines:
     min_relative_probability: 0.05

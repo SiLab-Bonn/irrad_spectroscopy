@@ -270,6 +270,19 @@ def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, count
         # Proper uncertainty: sigma = sqrt(N_total + N_bkg) for Poisson statistics
         # This accounts for both signal and background counting statistics
         net_area_err = np.sqrt(max(total_counts + bkg_area, 1))
+        # A joint edge fit already propagated the local background covariance.
+        # Preserve the Gaussian parameters for plotting and audit, not counting.
+        response_area = pk.get('response_area')
+        if response_area is not None:
+            corrected = float(response_area['area_counts'])
+            # Include a conservative model-choice term; the edge-template
+            # covariance alone does not capture uncertainty in its shape.
+            net_area_err = np.hypot(
+                max(net_area_err, float(response_area['area_error_counts'])),
+                corrected - net_area,
+            )
+            net_area = corrected
+            response_area['reported_area_error_counts'] = float(net_area_err)
 
         # Significance: net area / uncertainty
         significance = net_area / net_area_err if net_area_err > 0 else 0

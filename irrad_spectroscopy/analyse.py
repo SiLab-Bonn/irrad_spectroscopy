@@ -7,18 +7,24 @@ import numpy as np
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import find_peaks
 
+from irrad_spectroscopy.compton import review_compton_features
+from irrad_spectroscopy.compton_response import review_detector_response
+from irrad_spectroscopy.response_decisions import response_decisions
+from irrad_spectroscopy.response_estimation import apply_local_decisions, calibrated_estimate
 from irrad_spectroscopy.config import DEFAULT_CONFIG, get_config
 from irrad_spectroscopy.hypothesis import solve_isotope_hypotheses
-from irrad_spectroscopy.physics import calculate_activity_and_dose
+from irrad_spectroscopy.physics import calculate_activity_and_dose, gamma_dose_rate
 from irrad_spectroscopy.report import generate_peak_report
 from irrad_spectroscopy.spec_utils import (
     detect_detector,
     find_background_near,
     find_best_calibration,
     find_spe_files,
+    get_calibration_date,
     get_isotope_info,
     get_measurement_date,
     read_gcal,
+    read_sample_distance,
     read_sample_mass,
     read_geff,
     read_spe,
@@ -35,7 +41,7 @@ from irrad_spectroscopy.spectroscopy import (
     interpolate_bkg,
     subtract_background,
 )
-from irrad_spectroscopy.strlschv import check_strlschv
+from irrad_spectroscopy.strlschv import check_strlschv, strlschv_sum_error
 
 # Default lists kept as module constants for backwards compatibility.  The
 # active values are read from the config (see ``config.py`` / ``--config``).
@@ -513,6 +519,7 @@ def identify_unassigned_peaks(
     bg_scaled,
     found_peaks,
     max_candidates=None,
+    continuum_windows=(),
 ):
     """Match unassigned peak energies against the full gamma table.
 
@@ -526,6 +533,10 @@ def identify_unassigned_peaks(
     tol_frac = ai_cfg.get("match_tolerance_frac", 0.0008)
     corr_prob_min = ai_cfg.get("corroboration_probability_min", 0.02)
     corr_frac = ai_cfg.get("corroboration_fraction", 0.1)
+    sl_prob_min = ai_cfg.get("single_line_probability_min", 0.05)
+    sl_min_sig = ai_cfg.get("single_line_min_significance", 10.0)
+    sl_tol_kev = ai_cfg.get("single_line_tolerance_keV", 0.5)
+    sl_tol_frac = ai_cfg.get("single_line_tolerance_frac", 0.0005)
     if max_candidates is None:
         max_candidates = ai_cfg.get("max_candidates", 5)
     nat_lines = cfg.get("isotopes", {}).get(
@@ -559,6 +570,8 @@ def identify_unassigned_peaks(
                 continue
             if abs(e - line_energy) <= tol:
                 return True
+        if any(lo - tol <= line_energy <= hi + tol for lo, hi in continuum_windows):
+            return False
         m = np.abs(E - line_energy) <= tol
         if not np.any(m):
             return False
@@ -628,8 +641,16 @@ def identify_unassigned_peaks(
 
             n_present = len(present)
             n_expected = len(others)
+            energy_residual = abs(float(e0) - float(le))
             score = prob * (1.0 + 2.0 * n_present) * (0.8 ** len(absent))
-            if n_present >= 2:
+            # Naturally single-line nuclides (no other library line above the
+            # corroboration threshold) cannot provide co-line evidence.  Give
+            # them their own confidence class instead of permanently marking
+            # them "tentative"; the auto-identify gate applies stricter
+            # significance and energy-match requirements for them.
+            if n_expected == 0:
+                confidence = "single_line"
+            elif n_present >= 2:
                 confidence = "strong"
             elif n_present >= 1:
                 confidence = "likely"
@@ -645,13 +666,20 @@ def identify_unassigned_peaks(
                     "n_expected": n_expected,
                     "corroborating_energies": present,
                     "absent_energies": absent,
+                    "energy_residual": round(energy_residual, 4),
                     "score": round(float(score), 4),
                     "confidence": confidence,
                     "half_life": entry.get("half_life"),
                 }
             )
 
-        candidates.sort(key=lambda c: (-c["score"], -c["probability"]))
+        candidates.sort(
+            key=lambda c: (
+                -c["score"],
+                -c["probability"],
+                c.get("energy_residual", 0.0),
+            )
+        )
         peak = dict(peak)
         peak["candidates"] = candidates[:max_candidates]
         if xray_candidates:
@@ -706,10 +734,24 @@ def fit_peaks(
     """
     cfg = get_config()
     fit_cfg = cfg.get("fitting", {})
+    _ai_cfg = cfg.get("auto_identify", {})
     if sigma_keV is None:
         sigma_keV = fit_cfg.get("sigma_keV", 0.65)
     mu_tol = float(fit_cfg.get("mu_tolerance_keV", 3.0))
     mu_tol_fit = float(fit_cfg.get("mu_tolerance_fit_keV", min(mu_tol, 1.5)))
+    line_tol_kev = float(
+        fit_cfg.get(
+            "line_match_tolerance_keV",
+            _ai_cfg.get("match_tolerance_keV", 0.8),
+        )
+    )
+    line_tol_frac = float(
+        fit_cfg.get(
+            "line_match_tolerance_frac",
+            _ai_cfg.get("match_tolerance_frac", 0.0008),
+        )
+    )
+    line_tol_sigma = float(fit_cfg.get("line_match_sigma", 2.0))
     search_half = float(fit_cfg.get("peak_search_keV", mu_tol))
     height_sig = float(fit_cfg.get("peak_height_significance", 3.0))
 
@@ -830,10 +872,28 @@ def fit_peaks(
     found_peaks = {}
     for fit in merged:
         mu_fit = fit["mu"]
+        # Only accept expected lines whose tabulated energy agrees with the
+        # fitted centroid within the calibration-aware tolerance.  This window
+        # is deliberately wider than the 0.8 keV candidate tolerance because
+        # this calibration can sit ~1-2 keV off low-energy table values, so it
+        # does NOT by itself reject e.g. Ag-105 319.24 for a 320.2 keV peak.
+        # Protection against that misassignment is layered: when Cr-51 is
+        # active the closest line (Cr-51 320.08) wins here, the single-line
+        # auto-identification gates add Cr-51, and the global line-consistency
+        # check demotes a grossly inconsistent assignment if no closer line is
+        # active.
+        line_tol = min(
+            mu_tol,
+            max(
+                line_tol_kev,
+                line_tol_frac * abs(mu_fit),
+                line_tol_sigma * abs(float(fit["sigma"])),
+            ),
+        )
         eligible = [
             ent
             for ent in fit["entries"]
-            if abs(ent[1] - mu_fit) <= max(mu_tol, mu_tol_fit)
+            if abs(ent[1] - mu_fit) <= line_tol
         ]
         if not eligible:
             continue
@@ -882,12 +942,15 @@ def analyse_measurement(
     background_path : str or Path, optional
         Path to background file. Auto-detected if None.
     distance : float or None
-        Source-detector distance in cm. Defaults to ``geometry.distance_cm``
-        from the active configuration.
+        Source-detector distance in cm. If None, it is read from
+        ``metadata.yaml`` in the measurement folder (created from a matching
+        GammaVision .gxml if absent), then falls back to
+        ``geometry.distance_cm`` from the active configuration.
     mass : float or None
-        Sample mass in g. If None, the mass is read from GammaVision metadata
-        in the measurement folder (.gxml, text report, or Excel sheet); if no
-        mass information is found, 100.0 g is used.
+        Sample mass in g. If None, the mass is read from ``metadata.yaml`` in
+        the measurement folder (created from a matching .gxml if absent),
+        then from GammaVision metadata (.gxml, text report, or Excel sheet);
+        if no mass information is found, 100.0 g is used.
     isotope_labels : list of str, optional
         Isotope labels to search for
     rough_calibration : bool
@@ -939,11 +1002,39 @@ def analyse_measurement(
 
     cfg = get_config()
     geom_cfg = cfg.get("geometry", {})
-    if distance is None:
-        distance = float(geom_cfg.get("distance_cm", 30.0))
-
+    compton_cfg = cfg.get("compton") or {}
+    if not isinstance(compton_cfg, dict):
+        raise ValueError("compton configuration must be a mapping")
+    # YAML 1.1 also parses an unquoted off as False.
+    mode = compton_cfg.get("mode", "off")
+    compton_mode = "off" if mode is False else str(mode).strip().lower()
+    if compton_mode == "correct":
+        raise ValueError(
+            "compton.mode='correct' is not supported pending validation; "
+            "use 'off' or 'annotate'"
+        )
+    if compton_mode not in ("off", "annotate", "auto", "force"):
+        raise ValueError(
+            f"Unsupported compton.mode={compton_mode!r}; supported modes are "
+            "'off', 'annotate', 'auto' and 'force' (correction is pending validation)"
+        )
     # Find files
     signal_path, bg_detected = find_spe_files(folder)
+
+    # Resolve distance: explicit argument > folder metadata > config default
+    distance_source = None
+    if distance is None:
+        detected_distance, detected_distance_source = read_sample_distance(
+            signal_path
+        )
+        if detected_distance is not None:
+            distance = detected_distance
+            distance_source = detected_distance_source
+        else:
+            distance = float(geom_cfg.get("distance_cm", 30.0))
+    else:
+        distance = float(distance)
+        distance_source = "explicitly specified"
 
     # Resolve sample mass: explicit argument > folder metadata > config default
     default_mass = float(geom_cfg.get("default_mass_g", 100.0))
@@ -1023,6 +1114,37 @@ def analyse_measurement(
         if geff_files:
             geff_path = geff_files[0]
 
+    # Flag stale reference measurements/calibrations without blocking analysis.
+    if background_delta_days is None and background_path is not None and meas_date is not None:
+        bg_date = get_measurement_date(background_path)
+        if bg_date is not None:
+            background_delta_days = (bg_date - meas_date).total_seconds() / 86400.0
+    calibration_delta_days = None
+    if calibration_path is not None and not rough_calibration and meas_date is not None:
+        cal_date = get_calibration_date(calibration_path)
+        if cal_date is not None:
+            calibration_delta_days = (cal_date - meas_date).total_seconds() / 86400.0
+    try:
+        warning_days = float(cfg.get("report", {}).get("reference_warning_days", 30.0))
+    except (TypeError, ValueError):
+        warning_days = 30.0
+    if not np.isfinite(warning_days) or warning_days < 0:
+        warning_days = 30.0
+    reference_warnings = []
+    for kind, delta in (
+        ("background", background_delta_days),
+        ("calibration", calibration_delta_days),
+    ):
+        if delta is not None and abs(delta) > warning_days:
+            relation = "before" if delta < 0 else "after"
+            label = "Background" if kind == "background" else "Calibration"
+            reference_warnings.append({
+                "source": kind,
+                "delta_days": float(delta),
+                "message": (f"{label} is {abs(delta):.1f} days {relation} the measurement "
+                            f"(more than {warning_days:g} days)"),
+            })
+
     # Output directory
     if output_dir is None:
         output_dir = folder / "output"
@@ -1095,6 +1217,8 @@ def analyse_measurement(
             "background_path": background_path,
             "background_auto": background_auto,
             "background_delta_days": background_delta_days,
+            "calibration_delta_days": calibration_delta_days,
+            "reference_warnings": reference_warnings,
             "background_info": background_info,
             "detector": detector,
             "measurement_date": meas_date,
@@ -1114,6 +1238,9 @@ def analyse_measurement(
             "net_counts": net_counts,
             "bg_scaled": bg_scaled,
             "scale": scale,
+            "compton_features": [],
+            "detector_response": None,
+            "response_estimation": None,
         }
 
     # Interpolate background - use corrected energy calibration if offset is applied
@@ -1148,34 +1275,85 @@ def analyse_measurement(
 
     # Look for significant peaks that are not covered by the expected lines and
     # try to identify them against the complete gamma table.
-    unassigned_peaks = find_unassigned_peaks(
-        sig_energies, sig_counts, bg_scaled, net_counts, found_peaks
-    )
-    unassigned_peaks = identify_unassigned_peaks(
-        unassigned_peaks, sig_energies, sig_counts, bg_scaled, found_peaks
-    )
-    unassigned_peaks = filter_background_unassigned(
-        unassigned_peaks, sig_energies, sig_counts, bg_scaled
-    )
+    estimation = compton_cfg.get('estimation', {})
+    use_response = (compton_mode in ('auto', 'force') and compton_cfg.get('shadow_fit', True)
+                    and estimation.get('enabled', False))
+    sigma_detector = cfg.get('fitting', {}).get('sigma_keV', 0.65)
+
+    def review_pass(fitted):
+        unassigned = find_unassigned_peaks(
+            sig_energies, sig_counts, bg_scaled, net_counts, fitted
+        )
+        features = []
+        if compton_mode != "off":
+            features = review_compton_features(
+                sig_energies, net_counts, net_counts_err, fitted, unassigned,
+                sigma_detector, compton_cfg,
+            )
+        decisions = (response_decisions(features, fitted, unassigned, sigma_detector, estimation)
+                     if use_response else [])
+        unassigned, windows = apply_local_decisions(fitted, unassigned, decisions, sigma_detector)
+        identified = identify_unassigned_peaks(
+            unassigned, sig_energies, sig_counts, bg_scaled, fitted, continuum_windows=windows
+        )
+        return filter_background_unassigned(
+            identified, sig_energies, sig_counts, bg_scaled
+        ), features, decisions, windows
+
+    unassigned_peaks, compton_features, decisions, continuum_windows = review_pass(found_peaks)
     auto_identified_isotopes = []
+    single_line_identified_isotopes = []
     ai_cfg = cfg.get("auto_identify", {})
     ai_prob_min = ai_cfg.get("line_probability_min", 0.05)
     ai_min_co_lines = ai_cfg.get("min_co_lines", 2)
     ai_min_energy_add = ai_cfg.get("min_auto_add_energy_keV", 100.0)
+    sl_prob_min = float(ai_cfg.get("single_line_probability_min", 0.05))
+    sl_min_sig = float(ai_cfg.get("single_line_min_significance", 10.0))
+    sl_tol_kev = float(ai_cfg.get("single_line_tolerance_keV", 0.5))
+    sl_tol_frac = float(ai_cfg.get("single_line_tolerance_frac", 0.0005))
+    add_all_passing = bool(ai_cfg.get("add_all_passing_candidates", True))
     if auto_identify:
         for peak in unassigned_peaks:
             if peak.get("natural_background") or not peak["candidates"]:
                 continue
-            top = peak["candidates"][0]
-            if (
-                top["confidence"] == "strong"
-                and top["n_corroborating"] >= max(1, ai_min_co_lines - 1)
-                and top["probability"] >= ai_prob_min
-                and top["line_energy"] >= ai_min_energy_add
-                and top["isotope"] not in active_isotopes
-            ):
-                active_isotopes.append(top["isotope"])
-                auto_identified_isotopes.append(top["isotope"])
+            candidates = peak["candidates"] if add_all_passing else peak["candidates"][:1]
+            peak_sig = float(peak.get("significance", 0.0) or 0.0)
+            for cand in candidates:
+                iso = cand.get("isotope")
+                if iso in active_isotopes:
+                    continue
+                conf = cand.get("confidence")
+                prob = float(cand.get("probability", 0.0) or 0.0)
+                line_e = float(cand.get("line_energy", 0.0) or 0.0)
+                if line_e < ai_min_energy_add or prob <= 0:
+                    continue
+                is_strong = (
+                    conf == "strong"
+                    and cand.get("n_corroborating", 0) >= max(1, ai_min_co_lines - 1)
+                    and prob >= ai_prob_min
+                )
+                energy_residual = float(
+                    cand.get(
+                        "energy_residual",
+                        abs(float(peak.get("energy", 0.0)) - line_e),
+                    )
+                    or 0.0
+                )
+                sl_tol = max(sl_tol_kev, sl_tol_frac * line_e)
+                is_single_line = (
+                    conf == "single_line"
+                    and prob >= max(ai_prob_min, sl_prob_min)
+                    and peak_sig >= sl_min_sig
+                    and energy_residual <= sl_tol
+                )
+                if is_strong or is_single_line:
+                    active_isotopes.append(iso)
+                    auto_identified_isotopes.append(iso)
+                    if is_single_line and not is_strong:
+                        single_line_identified_isotopes.append(iso)
+                    cand["auto_added"] = True
+                    if not add_all_passing:
+                        break
         if auto_identified_isotopes:
             expected_peaks = collect_expected_peaks(active_isotopes)
             found_peaks = fit_peaks(
@@ -1194,15 +1372,15 @@ def analyse_measurement(
             hidden_background_peaks = list(
                 {h["name"]: h for h in hidden_background_peaks}.values()
             )
-            unassigned_peaks = find_unassigned_peaks(
-                sig_energies, sig_counts, bg_scaled, net_counts, found_peaks
-            )
-            unassigned_peaks = identify_unassigned_peaks(
-                unassigned_peaks, sig_energies, sig_counts, bg_scaled, found_peaks
-            )
-            unassigned_peaks = filter_background_unassigned(
-                unassigned_peaks, sig_energies, sig_counts, bg_scaled
-            )
+            unassigned_peaks, compton_features, decisions, continuum_windows = review_pass(found_peaks)
+
+    # Snapshot provisional fits before isotope rejection or retries. Never feed
+    # these diagnostic amplitudes back to the production analysis.
+    detector_response = review_detector_response(
+        sig_energies, net_counts, net_counts_err, found_peaks, unassigned_peaks,
+        cfg.get("fitting", {}).get("sigma_keV", 0.65),
+        {**compton_cfg, "mode": compton_mode}, detector,
+    )
 
     # Activity and dose rate
     has_efficiency = geff_path is not None and geff_path.exists()
@@ -1242,6 +1420,8 @@ def analyse_measurement(
             for u in unassigned_peaks:
                 if abs(float(u["energy"]) - le) <= tol:
                     return True
+            if any(lo - tol <= le <= hi + tol for lo, hi in continuum_windows):
+                return False
             m = np.abs(E_arr - le) <= tol
             if not np.any(m):
                 return False
@@ -1430,6 +1610,46 @@ def analyse_measurement(
             _iso = "_".join(_name.split("_")[:-1])
             if _iso in gamma_table and _iso not in _solver_isotopes:
                 _solver_isotopes.append(_iso)
+        # Keep competing hypotheses alive: add plausible candidates from the
+        # unassigned peaks to the joint NNLS pool so that the global fit (with
+        # missing-line penalties) can arbitrate instead of committing early.
+        _hyp_cfg = cfg.get("hypothesis", {})
+        if bool(_hyp_cfg.get("include_candidate_pool", True)):
+            _pool_min_sig = float(_hyp_cfg.get("candidate_min_significance", 10.0))
+            _sl_prob_min = float(ai_cfg.get("single_line_probability_min", 0.05))
+            _sl_tol_kev = float(ai_cfg.get("single_line_tolerance_keV", 0.5))
+            _sl_tol_frac = float(ai_cfg.get("single_line_tolerance_frac", 0.0005))
+            _ai_prob_min = float(ai_cfg.get("line_probability_min", 0.05))
+            for _u in unassigned_peaks:
+                if _u.get("natural_background"):
+                    continue
+                _u_sig = float(_u.get("significance", 0.0) or 0.0)
+                for _cand in _u.get("candidates", []) or []:
+                    _ci = _cand.get("isotope")
+                    if _ci not in gamma_table or _ci in _solver_isotopes:
+                        continue
+                    _cconf = _cand.get("confidence")
+                    _cprob = float(_cand.get("probability", 0.0) or 0.0)
+                    _cline = float(_cand.get("line_energy", 0.0) or 0.0)
+                    _cres = float(
+                        _cand.get(
+                            "energy_residual",
+                            abs(float(_u.get("energy", 0.0)) - _cline),
+                        )
+                        or 0.0
+                    )
+                    _include = False
+                    if _cconf in ("strong", "likely") and _cprob >= _ai_prob_min:
+                        _include = True
+                    elif (
+                        _cconf == "single_line"
+                        and _cprob >= max(_ai_prob_min, _sl_prob_min)
+                        and _u_sig >= _pool_min_sig
+                        and _cres <= max(_sl_tol_kev, _sl_tol_frac * _cline)
+                    ):
+                        _include = True
+                    if _include:
+                        _solver_isotopes.append(_ci)
         _bg_E = sig_energies if bg_scaled is not None else None
         _bg_C = bg_scaled if bg_scaled is not None else None
         hypothesis_result = solve_isotope_hypotheses(
@@ -1448,6 +1668,7 @@ def analyse_measurement(
             spectrum_energies=sig_energies,
             net_counts=net_counts,
             spectrum_err=net_counts_err,
+            continuum_windows=continuum_windows,
         )
 
     # Per-isotope activity summary and regulatory check (needed for the HTML report)
@@ -1496,22 +1717,16 @@ def analyse_measurement(
                 }
                 iso_dose_filtered[iso] = float(hinfo["activity"]) * coeff
 
-            # Peaks fitted under an isotope rejected by the global hypothesis
-            # fit are demoted to unassigned peaks instead of remaining in the
-            # isotope/peak tables.
-            accepted_isos = set(iso_activity_filtered)
-            for _name in list(found_peaks.keys()):
-                _iso = "_".join(_name.split("_")[:-1])
-                if _iso in accepted_isos or _iso in natural_bases:
-                    continue
+            def _demote_peak_to_unassigned(_name, _reason="hypothesis"):
+                """Move a fitted peak from the isotope tables to unassigned."""
                 _pk = found_peaks.pop(_name, None)
                 _act_info = activities.pop(_name, None)
                 dose_rates.pop(_name, None)
                 if _act_info is None:
-                    continue
+                    return None
                 _mu = float(_act_info.get("energy", 0.0))
                 if any(abs(float(u.get("energy", 0.0)) - _mu) < 0.5 for u in unassigned_peaks):
-                    continue
+                    return _mu
                 _sigma_val = (
                     abs(float(_pk["peak_fit"]["popt"][1]))
                     if _pk is not None else 0.3
@@ -1522,7 +1737,7 @@ def analyse_measurement(
                 )
                 _energy_val = round(_mu, 2)
                 _bkg_popt = (
-                    _pk.get("background", {}).get("popt", [0.0, 0.0])
+                    _pk.get("background", {}).get("popt", [0.0, 0.5])
                     if _pk is not None else [0.0, 0.0]
                 )
                 _bkg_slope = float(_bkg_popt[0])
@@ -1553,8 +1768,63 @@ def analyse_measurement(
                         "bkg_slope": round(_bkg_slope, 8),
                         "bkg_level": round(_bkg_level, 3),
                         "candidates": [],
+                        "demoted_reason": _reason,
                     }
                 )
+                return _mu
+
+            # Peaks fitted under an isotope rejected by the global hypothesis
+            # fit are demoted to unassigned peaks instead of remaining in the
+            # isotope/peak tables.
+            accepted_isos = set(iso_activity_filtered)
+            for _name in list(found_peaks.keys()):
+                _iso = "_".join(_name.split("_")[:-1])
+                if _iso in accepted_isos or _iso in natural_bases:
+                    continue
+                _demote_peak_to_unassigned(_name, "isotope rejected")
+
+            # Line-consistency check: if one line's individual activity is
+            # grossly incompatible with the isotope activity from the joint
+            # fit, that line is likely misassigned (e.g. a strong contaminant
+            # peak labelled as a weak line of a different isotope).  Demote it.
+            consistency_factor = float(
+                cfg.get("hypothesis", {}).get("line_consistency_factor", 10.0)
+            )
+            consistency_sigma = float(
+                cfg.get("hypothesis", {}).get("line_consistency_sigma", 5.0)
+            )
+            for _name in list(found_peaks.keys()):
+                _iso = "_".join(_name.split("_")[:-1])
+                if _iso not in iso_activity_filtered:
+                    continue
+                _line_info = activities.get(_name) or {}
+                _a_line = float(_line_info.get("activity", 0.0) or 0.0)
+                _e_line = float(_line_info.get("activity_err", 0.0) or 0.0)
+                _a_iso = float(iso_activity_filtered[_iso].get("activity", 0.0) or 0.0)
+                _e_iso = float(iso_activity_filtered[_iso].get("activity_err", 0.0) or 0.0)
+                if _a_line <= 0 or _a_iso <= 0:
+                    continue
+                _ratio = max(_a_line / _a_iso, _a_iso / _a_line)
+                _diff = abs(_a_line - _a_iso)
+                _sig_diff = np.hypot(_e_line, _e_iso)
+                if (
+                    _ratio > consistency_factor
+                    and _diff > consistency_sigma * max(_sig_diff, 1e-12)
+                ):
+                    _demote_peak_to_unassigned(_name, "line inconsistency")
+                    _lines = iso_activity_filtered[_iso].get("lines", [])
+                    if _name in _lines:
+                        _lines.remove(_name)
+                    if not _lines:
+                        iso_activity_filtered.pop(_iso, None)
+                        iso_dose_filtered.pop(_iso, None)
+                    else:
+                        _coeff = 0.0
+                        for _ln in _lines:
+                            _al = float(activities.get(_ln, {}).get("activity", 0.0) or 0.0)
+                            if _al > 0:
+                                _coeff += float(dose_rates.get(_ln, 0.0)) / _al
+                        iso_dose_filtered[_iso] = _a_iso * _coeff
 
         if not iso_activity_filtered:
             # Fallback / no efficiency-independent path: weighted mean of
@@ -1592,11 +1862,6 @@ def analyse_measurement(
                     "lines": _d["lines"],
                 }
                 iso_dose_filtered[iso] = _act * _d.get("dose_coeff", 0.0)
-
-        if regulatory_backend == "strlschv_de":
-            strl_results, sum_bg_ratio = check_strlschv(
-                iso_activity_filtered, mass
-            )
 
     # Retry fitting expected lines of accepted isotopes that are missing but
     # have a significant predicted peak (based on the global hypothesis
@@ -1657,6 +1922,8 @@ def analyse_measurement(
                 if not (e_min_r <= _Ef <= e_max_r):
                     continue
                 _tol = max(_tol_min, _tol_frac * _Ef)
+                if any(lo <= _Ef <= hi for lo, hi in continuum_windows):
+                    continue
                 # skip lines already covered by fitted/unassigned/hidden peaks
                 _covered = False
                 for _mu_f, _sig_f in zip(fitted_energies_r, fitted_sigmas_r):
@@ -1721,6 +1988,8 @@ def analyse_measurement(
                 if _res is None:
                     continue
                 _mu_fit = float(_res["popt"][0])
+                if any(lo <= _mu_fit <= hi for lo, hi in continuum_windows):
+                    continue
                 _sig_fit = abs(float(_res["popt"][1]))
                 _h_fit = float(_res["popt"][-1])
                 if abs(_mu_fit - _Ef) > max(_retry_mu_tol, _tol):
@@ -1773,7 +2042,30 @@ def analyse_measurement(
                     iso_dose_filtered[_iso] = float(iso_dose_filtered.get(_iso, 0.0)) + _act_iso * _coeff_line
                 retried_peaks.append(_key)
 
-    gamma_table = _load_full_gamma_table()
+    # Once an isotope activity is inferred, every catalogue gamma emission
+    # contributes to its source dose, even if a line was not fitted. Never add
+    # the observed Compton counts as another emission. Use the same coefficient
+    # for the photopeak and full-spectrum activity methods.
+    for _iso, _info in iso_activity_filtered.items():
+        _lines = gamma_table.get(_iso, {}).get('lines', [])
+        _coeff = sum(gamma_dose_rate(float(_energy), float(_prob), 1.0, distance)
+                     for _energy, _prob, _key in _lines if float(_prob) > 0)
+        iso_dose_filtered[_iso] = float(_info['activity']) * _coeff
+
+    # Keep line-level measurements and hypothesis diagnostics separate from
+    # the final isotope estimate. Regulatory and dose outputs use one solution.
+    response_estimation = None
+    if use_response:
+        extended = object_size is not None or (object_offset is not None and any(object_offset))
+        response_estimation = calibrated_estimate(
+            estimation, detector, distance, geff_path, extended, sig_energies,
+            net_counts, net_counts_err, sig_live, gamma_table, iso_activity_filtered,
+            iso_dose_filtered,
+        )
+        response_estimation['local_decisions'] = decisions
+    if regulatory_backend == 'strlschv_de' and has_efficiency and activities:
+        strl_results, sum_bg_ratio = check_strlschv(iso_activity_filtered, mass)
+
     iso_summary = []
     for iso in sorted(iso_activity_filtered):
         info = iso_activity_filtered[iso]
@@ -1784,6 +2076,11 @@ def analyse_measurement(
                 "activity": float(info["activity"]),
                 "activity_err": float(info["activity_err"]),
                 "dose": float(iso_dose_filtered.get(iso, 0.0)),
+                # Activity-only uncertainty; dose coefficients and geometry
+                # have additional uncertainties not represented here.
+                "dose_err": (float(iso_dose_filtered.get(iso, 0.0))
+                             * float(info.get("activity_err", 0.0))
+                             / float(info["activity"]) if float(info["activity"]) > 0 else None),
                 "half_life": gamma_table.get(iso, {}).get("half_life"),
                 "lines": info["lines"],
             }
@@ -1953,6 +2250,8 @@ def analyse_measurement(
                 "bq_g": float(r["Bq_g"]),
                 "bq_g_limit": None if bq_g_limit is None else float(bq_g_limit),
                 "ratio": None if r["ratio_Bq_g"] is None else float(r["ratio_Bq_g"]),
+                "ratio_err": (None if r.get("ratio_Bq_g_err") is None
+                              else float(r["ratio_Bq_g_err"])),
                 "in_table": bool(r["in_table"]),
                 "status": status,
                 "lines": list(iso_activity_filtered.get(iso, {}).get("lines", [])),
@@ -1995,20 +2294,26 @@ def analyse_measurement(
         "contact_dose": contact_dose,
         "annual_dose_uSv": total_dose * annual_hours,
         "strl": strl_rows,
-        "strl_sum": float(sum_bg_ratio),
-        "strl_pass": bool(
-            regulatory_backend != "none"
-            and sum_bg_ratio < 1.0
-            and not strl_unlisted
-        ),
+        "strl_sum": float(sum_bg_ratio) if strl_results else None,
+        "strl_sum_err": strlschv_sum_error(strl_results) if strl_results else None,
+        # A missing efficiency or absence of evaluated nuclides is not a pass.
+        "strl_pass": (bool(sum_bg_ratio < 1.0 and not strl_unlisted)
+                      if regulatory_backend == "strlschv_de" and strl_results else None),
         "strl_unlisted": bool(strl_unlisted),
+        "background_delta_days": background_delta_days,
+        "calibration_delta_days": calibration_delta_days,
+        "reference_warning_days": warning_days,
+        "reference_warnings": reference_warnings,
         "hidden_peaks": hidden_background_peaks,
         "auto_identified_isotopes": auto_identified_isotopes,
+        "single_line_identified_isotopes": single_line_identified_isotopes,
         "regulatory_backend": regulatory_backend,
         "spatial_correction": spatial_correction,
         "expected_lines": expected_lines,
         "expected_lines_min_relative_probability": min_rel_prob,
         "retried_peaks": retried_peaks,
+        "detector_response": detector_response,
+        "response_estimation": response_estimation,
     }
 
     # Generate report
@@ -2026,6 +2331,7 @@ def analyse_measurement(
         scale=scale,
         unassigned_peaks=unassigned_peaks,
         summary=summary_data,
+        compton_features=compton_features,
     )
 
     return {
@@ -2034,6 +2340,8 @@ def analyse_measurement(
         "background_path": background_path,
         "background_auto": background_auto,
         "background_delta_days": background_delta_days,
+        "calibration_delta_days": calibration_delta_days,
+        "reference_warnings": reference_warnings,
         "background_info": background_info,
         "detector": detector,
         "measurement_date": meas_date,
@@ -2058,6 +2366,7 @@ def analyse_measurement(
         "unassigned_peaks": unassigned_peaks,
         "hidden_background_peaks": hidden_background_peaks,
         "auto_identified_isotopes": auto_identified_isotopes,
+        "single_line_identified_isotopes": single_line_identified_isotopes,
         "activities": activities,
         "dose_rates": dose_rates,
         "has_efficiency": has_efficiency,
@@ -2068,6 +2377,9 @@ def analyse_measurement(
         "spatial_correction": spatial_correction,
         "expected_lines": expected_lines,
         "retried_peaks": retried_peaks,
+        "compton_features": compton_features,
+        "detector_response": detector_response,
+        "response_estimation": response_estimation,
         "iso_activity": iso_activity_filtered,
         "iso_dose": iso_dose_filtered,
         "hypothesis_result": hypothesis_result,

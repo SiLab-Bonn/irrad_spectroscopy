@@ -95,6 +95,37 @@ def get_strlschv_limits(isotope_filter=None):
     return result
 
 
+def _activity_relative_error(act_info, activity):
+    try:
+        err = float(act_info.get("activity_err"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not np.isfinite(err) or err <= 0 or not np.isfinite(activity) or activity <= 0:
+        return None
+    return err / activity
+
+
+def strlschv_sum_error(results):
+    """Quadrature of per-isotope ratio errors; None if any is unavailable.
+
+    Assumes independent ratio uncertainties. Shared calibration or model
+    correlations are not represented in the existing activity uncertainties.
+    """
+    errors = []
+    for result in results.values():
+        if result.get("activity", 0) <= 0:
+            continue
+        if not result.get("in_table", False):
+            return None
+        if result.get("ratio_Bq_g") is None:
+            return None
+        err = result.get("ratio_Bq_g_err")
+        if err is None:
+            return None
+        errors.append(float(err))
+    return float(np.sqrt(sum(e * e for e in errors))) if errors else None
+
+
 def check_strlschv(iso_activity, sample_mass_g, table_file=None):
     """Check StrlSchV Anlage 4 Freigrenzen using Summenformel.
 
@@ -149,6 +180,7 @@ def check_strlschv(iso_activity, sample_mass_g, table_file=None):
                 "surface_limit": None,
                 "ratio_Bq": None,
                 "ratio_Bq_g": None,
+                "ratio_Bq_g_err": None,
                 "in_table": False,
             }
             continue
@@ -156,6 +188,11 @@ def check_strlschv(iso_activity, sample_mass_g, table_file=None):
         Bq_g = activity / sample_mass_g
         ratio_Bq = activity / limit["Bq"] if limit["Bq"] and limit["Bq"] > 0 else 0
         ratio_Bq_g = Bq_g / limit["Bq_g"] if limit["Bq_g"] and limit["Bq_g"] < float("inf") else 0
+        if limit["Bq_g"] and limit["Bq_g"] < float("inf"):
+            rel_err = _activity_relative_error(act_info, activity)
+            ratio_Bq_g_err = ratio_Bq_g * rel_err if rel_err is not None else None
+        else:
+            ratio_Bq_g_err = 0.0
 
         # Anlage 4 Erläuterung zu Spalten 2 und 3: for the specific-activity
         # (uneingeschränkte Freigabe) path the Summenformel is sum(Ci/FGi) with
@@ -170,6 +207,7 @@ def check_strlschv(iso_activity, sample_mass_g, table_file=None):
             "surface_limit": limit.get("surface_Bq_cm2"),
             "ratio_Bq": ratio_Bq,
             "ratio_Bq_g": ratio_Bq_g,
+            "ratio_Bq_g_err": ratio_Bq_g_err,
             "in_table": True,
         }
 

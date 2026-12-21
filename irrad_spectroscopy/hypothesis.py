@@ -45,6 +45,7 @@ def solve_isotope_hypotheses(
     spectrum_energies=None,
     net_counts=None,
     spectrum_err=None,
+    continuum_windows=(),
 ):
     """Solve isotope activities globally from observed peak areas.
 
@@ -76,6 +77,9 @@ def solve_isotope_hypotheses(
         grouped into local energy clusters and their actual measured net sums
         are used as observations instead of assuming zero, so a peak missed by
         the first fitter still contributes to the isotope hypothesis.
+    continuum_windows : sequence of (low_keV, high_keV)
+        Omit unmatched raw-count constraints overlapping confirmed continuum.
+        Resolved narrow-line observations are retained.
     min_significance : float
         Isotopes with fitted activity below this multiple of their standard
         uncertainty are marked as not significant.
@@ -232,6 +236,10 @@ def solve_isotope_hypotheses(
     cluster_rows = []
     for cl in clusters:
         ef = float(cl["energy"])
+        if any(lo - background_half_keV <= ef <= hi + background_half_keV
+               for lo, hi in continuum_windows):
+            # Neither a raw continuum sum nor a precise zero measures a line.
+            continue
         if have_spectrum:
             m = np.abs(spec_E - ef) <= background_half_keV
             if np.any(m):

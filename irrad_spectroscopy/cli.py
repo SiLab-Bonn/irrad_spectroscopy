@@ -371,6 +371,8 @@ def _process_folder(folder, args):
             print("           selected by measurement date only; check it with --background/-b")
         if results['measurement_date']:
             print(f"  Date: {results['measurement_date'].strftime('%Y-%m-%d %H:%M')}")
+        for warning in results.get('reference_warnings', []):
+            print(f"  WARNING: {warning['message']}")
 
         # Calibration info
         if results['cal_coeffs'][2] != 0:
@@ -571,6 +573,24 @@ def _process_folder(folder, args):
                       f"signif={p['significance']:4.1f}σ  -> {cand_str}")
         else:
             print("\nNo unassigned significant peaks found.")
+
+        compton_features = results.get('compton_features') or []
+        if compton_features:
+            print(f"\nCompton review: {len(compton_features)} region(s) — predictions, "
+                  f"not detections (see HTML Peak Review)")
+
+        response = results.get('detector_response')
+        if response:
+            parents = ', '.join(f"{p['energy']:.2f} keV" for p in response['screening']
+                                if p['selected'])
+            detail = response.get('reason') or parents
+            print(f"Detector response (diagnostic only): {response['status']}"
+                  + (f" — {detail}" if detail else ""))
+
+        estimate = results.get('response_estimation')
+        if estimate:
+            print(f"Activity estimation: {estimate['method']} — {estimate['reason']} "
+                  f"({len(estimate['local_decisions'])} local continuum decisions)")
 
         exp_lines = results.get('expected_lines') or []
         if exp_lines:
@@ -798,8 +818,9 @@ def main():
     parser.add_argument(
         "--config",
         default=None,
-        help="YAML configuration file or bundled preset name (hiskp, generic) "
-             "overriding the built-in defaults",
+        help="YAML configuration file or bundled preset name (hiskp, generic). "
+             "Default: bundled hiskp preset; custom YAML and generic start from "
+             "the neutral built-in defaults",
     )
     parser.add_argument(
         "--detector",

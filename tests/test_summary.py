@@ -4,7 +4,7 @@ import json
 from irrad_spectroscopy.summary import generate_summary, scan_reports
 
 
-def _write_report(path, name, isotopes, strl_pass=True):
+def _write_report(path, name, isotopes, strl_pass=True, strl=None):
     summary = {
         "title": f"{name} Analysis Report",
         "folder": name,
@@ -14,7 +14,7 @@ def _write_report(path, name, isotopes, strl_pass=True):
         "distance_cm": 30.0,
         "isotopes": isotopes,
         "total_dose": 1.4e-5,
-        "strl": [{"isotope": "134_Cs", "status": "OK"}],
+        "strl": strl if strl is not None else [{"isotope": "134_Cs", "status": "OK"}],
         "strl_sum": 0.37,
         "strl_pass": strl_pass,
         "strl_unlisted": False,
@@ -52,3 +52,26 @@ def test_scan_and_generate_summary(tmp_path):
     assert "134_Cs" in text and "82_Br" in text
     # '#' in a path must be URL-encoded in links
     assert "HZ%232" in text
+
+
+def test_failing_isotope_highlighted(tmp_path):
+    _write_report(
+        tmp_path / "HZ-3" / "output" / "HZ-3_peak_review.html",
+        "HZ-3",
+        [
+            {"isotope": "134_Cs", "activity": 52.5, "activity_err": 2.41},
+            {"isotope": "152_Eu", "activity": 5.0, "activity_err": 0.3},
+        ],
+        strl_pass=False,
+        strl=[
+            {"isotope": "134_Cs", "status": "OK", "ratio": 0.2},
+            {"isotope": "152_Eu", "status": "FAIL", "ratio": 1.7},
+        ],
+    )
+    out, _ = generate_summary(tmp_path)
+    text = out.read_text(encoding="utf-8")
+    assert 'class="iso iso-fail" title="Fails StrlSchV Freigabe' in text
+    # The failing span belongs to 152_Eu, the passing one stays plain
+    assert 'class="iso">134_Cs:' in text
+    assert 'iso-fail" title="Fails StrlSchV Freigabe (ratio Ci/FGi = 1.7)">152_Eu:' in text
+

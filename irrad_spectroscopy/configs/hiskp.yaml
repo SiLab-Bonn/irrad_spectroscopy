@@ -23,6 +23,10 @@ paths:
   - bg
   - background
   - hintergrund
+  calibration_keywords:
+  - calib
+  - calibration
+  - eich
   read_mass_from_metadata: true
 calibration:
   anchors:
@@ -118,6 +122,17 @@ background_filter:
   sideband_min_keV: 4.0
 regulatory:
   backend: strlschv_de
+compton:
+  mode: auto
+  shadow_fit: true
+  estimation:
+    enabled: true
+    local_refit: true
+    suppress_continuum: true
+    full_spectrum: true
+    calibration_file: null
+    max_chi2_red: 2.0
+    max_activity_pull: 3.0
 geometry:
   distance_cm: 30.0
   default_mass_g: 100.0

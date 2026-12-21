@@ -85,7 +85,8 @@ irrad-analyse-folder /path/to/parent --jobs 0
 # Override background file
 irrad-analyse-folder /path/to/folder --background /path/to/background.Spe
 
-# The sample mass is read from GammaVision metadata when --mass is omitted
+# Sample mass and distance are read from metadata.yaml (created from the
+# matching GammaVision .gxml if absent) when --mass/--distance are omitted
 irrad-analyse-folder /path/to/folder --auto-identify
 
 # Discover all measurement folders below a parent directory (recursively)
@@ -111,6 +112,17 @@ It scans recursively for `*_peak_review.html`, extracts the summary data and
 writes `<folder>/summary.html` with isotope activities, total dose, StrlSchV
 result, peak pass counts and relative links to each detailed report and log.
 
+### Folder metadata
+
+Each measurement folder can contain a `metadata.yaml` with sample/geometry
+values such as `mass_g`, `distance_cm`, `sample_id`, `material`, `volume_cm3`
+and `density_g_cm3`. Values in `metadata.yaml` take precedence over GammaVision
+metadata. If the file does not exist, it is created automatically from the
+matching `.gxml` when the folder is analysed. Folders containing several
+spectra store per-spectrum entries under `spectra: {<spe_stem>: {...}}`.
+Data already present in the `.Spe` file (dates, live times, spectrum) is not
+duplicated.
+
 The script automatically:
 - Detects detector type (D1/D5) from filename or GammaVision header
 - Finds signal and background files
@@ -120,9 +132,10 @@ The script automatically:
 
 ### Configuration
 
-The built-in defaults are institution-neutral: no detector registry,
-generic calibration/background directory search, no regulatory backend and no
-spatial response model. Any part can be overridden with a YAML file passed via
+The CLI and Python API default to the bundled **HISKP/Bonn** preset, including
+German StrlSchV checks. For other sites use `--config generic` or a custom
+YAML file. Explicit YAML files overlay the neutral base, not the HISKP preset.
+To customise HISKP, copy `irrad_spectroscopy/configs/hiskp.yaml` and pass it via
 `--config`:
 
 ```bash
@@ -168,12 +181,39 @@ regulatory:
   backend: none          # "strlschv_de" for German StrlSchV Anlage 4 or "none"
 
 report:
+  reference_warning_days: 30.0  # warn if calibration/background differs by more
   plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js
 ```
 
 For fully offline reports, point `report.plotly_js` at a local Plotly JS file;
 it will be embedded into the generated HTML. Use `--detector`, `--distance`
 and `--mass` for per-run overrides.
+
+### Compton review
+
+Full analyses include Compton edge and backscatter predictions in the HTML
+Peak Review. The default settings are:
+
+```yaml
+compton:
+  mode: auto  # off | annotate | auto | force
+  shadow_fit: true
+```
+
+`auto` fits a semi-empirical detector response when a strong parent and at
+least two spectral indicators support it. Open **Report → Detector Response**
+for trigger reasons, fitted components and residuals. Use `force` to bypass
+screening thresholds, `annotate` for local checks only, or `"off"` to disable
+review. Set `shadow_fit: false` to keep predictions without fitting.
+
+HISKP enables continuum-aware estimation. Supported local edge fits can
+refine line areas or exclude a broad continuum candidate. The semi-empirical
+plot is diagnostic, not an absolute calibration. Full-spectrum isotope totals
+require a validated, matching `.response.json` alongside the `.geff` or in
+`compton.estimation.calibration_file`. Otherwise the analysis uses photopeak
+activities and reports why. Check **Report → Activity estimation** or
+`result["response_estimation"]`. Set `compton.estimation.enabled: false` to
+retain the diagnostic fits only. See the [calibration and validation guide](doc/compton-handling-plan.md).
 
 ### Folder Structure
 

@@ -89,7 +89,9 @@ def scan_reports(root):
                 "isotopes": report.get("isotopes") or [],
                 "total_dose": report.get("total_dose"),
                 "strl_sum": report.get("strl_sum"),
+                "strl_sum_err": report.get("strl_sum_err"),
                 "strl_pass": report.get("strl_pass"),
+                "reference_warnings": report.get("reference_warnings") or [],
                 "strl_unlisted": report.get("strl_unlisted"),
                 "strl": report.get("strl") or [],
                 "regulatory_backend": report.get("regulatory_backend", "none"),
@@ -123,12 +125,30 @@ def render_summary(entries, root, output_path, title=None):
             if log_path.exists()
             else ""
         )
+        strl_by_iso = {
+            row.get("isotope"): row for row in (e.get("strl") or [])
+        }
         iso_parts = []
         for iso in e["isotopes"]:
             label = _escape(iso.get("isotope", "?"))
             act = _fmt_activity(iso.get("activity"))
             err = _fmt_activity(iso.get("activity_err"))
-            iso_parts.append(f"<span class=\"iso\">{label}: {act} ± {err} Bq</span>")
+            row = strl_by_iso.get(iso.get("isotope"), {})
+            cls = "iso"
+            title_attr = ""
+            if row.get("status") == "FAIL":
+                cls += " iso-fail"
+                ratio = row.get("ratio")
+                if isinstance(ratio, (int, float)):
+                    title_attr = f' title="Fails StrlSchV Freigabe (ratio Ci/FGi = {ratio:.3g})"'
+                else:
+                    title_attr = ' title="Fails StrlSchV Freigabe"'
+            elif row.get("status") == "NOT LISTED":
+                cls += " iso-manual"
+                title_attr = ' title="Not listed in StrlSchV Anlage 4 — manual assessment required"'
+            iso_parts.append(
+                f"<span class=\"{cls}\"{title_attr}>{label}: {act} ± {err} Bq</span>"
+            )
         isotopes_html = "<br>".join(iso_parts) if iso_parts else "—"
 
         dose = e.get("total_dose")
@@ -139,12 +159,17 @@ def render_summary(entries, root, output_path, title=None):
         else:
             if e.get("strl_unlisted"):
                 status = '<span class="fail">MANUAL</span>'
-            elif e.get("strl_pass"):
+            elif e.get("strl_pass") is True:
                 status = '<span class="ok">PASS</span>'
-            else:
+            elif e.get("strl_pass") is False:
                 status = '<span class="fail">FAIL</span>'
+            else:
+                status = '<span class="fail">NOT EVALUATED</span>'
             s = e.get("strl_sum")
+            sum_err = e.get("strl_sum_err")
             sum_str = f"{s:.4g}" if isinstance(s, (int, float)) else "—"
+            if isinstance(sum_err, (int, float)):
+                sum_str += f" ± {sum_err:.2g}"
             strl_html = f"{sum_str} {status}"
 
         mass = e.get("mass_g")
@@ -152,9 +177,13 @@ def render_summary(entries, root, output_path, title=None):
         dist = e.get("distance_cm")
         dist_str = f"{dist:.0f} cm" if isinstance(dist, (int, float)) else "—"
 
+        warning_html = (
+            '<br><span class="fail">Stale background/calibration</span>'
+            if e.get("reference_warnings") else ""
+        )
         rows.append(
             "<tr>"
-            f"<td><a href=\"{report_link}\"><strong>{_escape(e['name'])}</strong></a></td>"
+            f"<td><a href=\"{report_link}\"><strong>{_escape(e['name'])}</strong></a>{warning_html}</td>"
             f"<td>{_escape(e['date'])}</td>"
             f"<td>{_escape(e['detector'])}</td>"
             f"<td>{_escape(mass_str)}<br><small>{_escape(dist_str)}</small></td>"
@@ -199,6 +228,10 @@ def render_summary(entries, root, output_path, title=None):
   a {{ color:#4fc3f7; text-decoration:none; }}
   a:hover {{ text-decoration:underline; }}
   .iso {{ display:inline-block; margin:1px 0; white-space:nowrap; }}
+  .iso-fail {{ color:var(--accent); font-weight:700; background:rgba(233,69,96,0.15);
+               border:1px solid var(--accent); border-radius:3px; padding:0 4px; }}
+  .iso-manual {{ color:#e6b450; font-weight:600; border:1px dashed #e6b450;
+                  border-radius:3px; padding:0 4px; }}
   .ok {{ color:var(--ok); font-weight:600; }}
   .fail {{ color:var(--accent); font-weight:600; }}
   small {{ color:var(--muted); }}
@@ -316,6 +349,8 @@ def main(argv=None):
             status = "—"
         elif e.get("strl_unlisted"):
             status = "MANUAL"
+        elif e.get("strl_pass") is None:
+            status = "NOT EVAL"
         else:
             status = "PASS" if e.get("strl_pass") else "FAIL"
         print(

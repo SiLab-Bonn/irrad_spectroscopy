@@ -34,6 +34,18 @@ def _compact_energy_list(values):
     return _compact_number_list(values, decimals=3)
 
 
+def _json_for_script(obj):
+    """Serialize JSON for embedding in a <script> block without HTML breakout."""
+    return (
+        json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def generate_peak_report(
     found_peaks,
     activities,
@@ -47,6 +59,7 @@ def generate_peak_report(
     scale=1.0,
     unassigned_peaks=None,
     summary=None,
+    compton_features=None,
 ):
     """Generate an interactive HTML page for reviewing peak fits.
 
@@ -72,6 +85,9 @@ def generate_peak_report(
         Scaled background counts (for combined plot).
     scale : float
         Background scale factor.
+    compton_features : list of dict, optional
+        Compton review records from the analysis. Predictions are annotations
+        only and never change peak fits, identifications or activities.
     """
     peaks_data = []
     for name in sorted(found_peaks.keys(), key=lambda x: activities.get(x, {}).get("energy", 0)):
@@ -152,19 +168,33 @@ def generate_peak_report(
     html = _build_html(
         peaks_data, overview, combined, title,
         unassigned_peaks=unassigned_peaks, summary=summary,
+        compton_features=compton_features,
     )
     Path(output_path).write_text(html, encoding="utf-8")
     return output_path
 
 
-def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, summary=None):
+def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, summary=None,
+                compton_features=None):
     plotly_script_tag = _plotly_script_tag()
     _dumps = lambda obj: json.dumps(obj, separators=(",", ":"))
     peaks_json = _dumps(peaks_data)
     overview_json = _dumps(overview)
     combined_json = _dumps(combined) if combined else "null"
     unassigned_json = _dumps(unassigned_peaks or [])
-    summary_json = _dumps(summary or {})
+    summary_json = _json_for_script(summary or {})
+    compton_features = compton_features or []
+    compton_json = _json_for_script(compton_features)
+    compton_overview_toggle = (
+        '<label><input type="checkbox" id="showComptonOverview" '
+        'onchange="toggleComptonOverview()"> Show Compton predictions</label>'
+        if compton_features else ""
+    )
+    compton_combined_toggle = (
+        '<label><input type="checkbox" id="showComptonCombined" '
+        'onchange="toggleComptonCombined()"> Show Compton predictions</label>'
+        if compton_features else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -336,6 +366,7 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
     <label><input type="checkbox" id="showFailed" checked onchange="toggleFailed()"> Show failed peaks</label>
     <label><input type="checkbox" id="showOverviewPeaks" onchange="toggleOverviewPeaks()"> Show all peak fits</label>
     <label><input type="checkbox" id="showMissingOverview" onchange="toggleMissingOverview()"> Show missing expected lines</label>
+    {compton_overview_toggle}
   </div>
   <div style="flex:1 1 auto; min-height:0; padding: 12px;">
     <div id="overviewPlot" style="width:100%; height:100%;"></div>
@@ -347,6 +378,7 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
     <label><input type="checkbox" id="showCombinedPeaks" onchange="toggleCombinedPeaks()"> Show all peak fits</label>
     <label><input type="checkbox" id="showMissingCombined" onchange="toggleMissingCombined()"> Show missing expected lines</label>
     <label><input type="checkbox" id="showUnassignedCombined" checked onchange="toggleUnassignedCombined()"> Show unassigned peaks</label>
+    {compton_combined_toggle}
   </div>
   <div style="flex:1 1 auto; min-height:0; padding: 12px;">
     <div id="combinedPlot" style="width:100%; height:100%;"></div>
@@ -403,6 +435,7 @@ const PEAKS = {peaks_json};
 const OVERVIEW = {overview_json};
 const COMBINED = {combined_json};
 const UNASSIGNED = {unassigned_json};
+const COMPTON = {compton_json};
 const REPORT = {summary_json};
 let currentIdx = 0;
 let currentMode = 'peak';
@@ -420,6 +453,75 @@ let showMissingExpectedOnly = false;
 let showMissingOverview = false;
 let showMissingCombined = false;
 let showUnassignedCombined = true;
+let showComptonOverview = false;
+let showComptonCombined = false;
+
+// Flatten kinematic predictions across review regions. These are annotations
+// only ("predictions, not detections"); they never modify peak results.
+function _comptonPredictions() {{
+  const out = [];
+  for (const rec of COMPTON) {{
+    if (!rec) continue;
+    for (const p of (rec.predictions || [])) {{
+      if (!p || p.energy_keV == null || !isFinite(Number(p.energy_keV))) continue;
+      out.push({{
+        kind: p.kind,
+        parent_id: p.parent_id,
+        parent_energy_keV: p.parent_energy_keV,
+        energy_keV: Number(p.energy_keV),
+        shadow: p.shadow || null,
+        low_keV: rec.low_keV,
+        high_keV: rec.high_keV,
+        state: rec.state,
+        reason: rec.reason,
+      }});
+    }}
+  }}
+  return out;
+}}
+
+function _fmtNum(v, digits) {{
+  if (v == null) return '—';
+  const n = Number(v);
+  return isFinite(n) ? n.toFixed(digits) : '—';
+}}
+
+function _comptonHover(p) {{
+  const kind = p.kind === 'edge' ? 'edge' : (p.kind === 'backscatter' ? 'backscatter' : String(p.kind || 'feature'));
+  let s = `<b>Compton ${{_esc(kind)}} — prediction, not detection</b><br>` +
+    `Predicted: ${{_esc(_fmtNum(p.energy_keV, 2))}} keV<br>` +
+    `Parent: ${{_esc(p.parent_id != null ? p.parent_id : '—')}} ` +
+    `(${{_esc(_fmtNum(p.parent_energy_keV, 2))}} keV)<br>` +
+    `Region: ${{_esc(_fmtNum(p.low_keV, 2))}}–${{_esc(_fmtNum(p.high_keV, 2))}} keV | ` +
+    `state: ${{_esc(p.state || 'predicted')}}`;
+  if (p.shadow && p.shadow.state) {{
+    s += `<br>shadow: ${{_esc(p.shadow.state)}}` +
+      (p.shadow.reason ? ` — ${{_esc(p.shadow.reason)}}` : '');
+  }}
+  if (p.reason) s += `<br>${{_esc(p.reason)}}`;
+  return s;
+}}
+
+function _comptonTrace(isLog, yMax) {{
+  if (!COMPTON.length) return null;
+  const preds = _comptonPredictions();
+  if (!preds.length) return null;
+  const y = preds.map(() => isLog ? Math.max(1, yMax * 0.65) : yMax * 0.85);
+  return {{
+    x: preds.map(p => p.energy_keV),
+    y: y,
+    mode: 'markers',
+    name: 'Compton predictions (not detections)',
+    marker: {{
+      color: preds.map(p => p.state === 'ambiguous' ? '#ffb74d' : '#ff5252'),
+      size: 11,
+      symbol: 'diamond-open',
+      line: {{ width: 1.5 }},
+    }},
+    text: preds.map(p => _comptonHover(p)),
+    hovertemplate: '%{{text}}<extra></extra>',
+  }};
+}}
 
 function toggleTheme() {{
   isDark = !isDark;
@@ -497,6 +599,16 @@ function toggleMissingCombined() {{
 
 function toggleUnassignedCombined() {{
   showUnassignedCombined = document.getElementById('showUnassignedCombined').checked;
+  if (combinedDrawn && COMBINED) drawCombined();
+}}
+
+function toggleComptonOverview() {{
+  showComptonOverview = document.getElementById('showComptonOverview').checked;
+  drawOverviewFiltered(document.getElementById('showFailed').checked);
+}}
+
+function toggleComptonCombined() {{
+  showComptonCombined = document.getElementById('showComptonCombined').checked;
   if (combinedDrawn && COMBINED) drawCombined();
 }}
 
@@ -701,9 +813,12 @@ function drawOverviewFiltered(showFailed) {{
     legend: {{ x: 1.02, y: 1, font: {{ size: 9 }} }},
   }};
 
+  const comptonTrace = showComptonOverview ? _comptonTrace(isLog, yMax) : null;
+
   const traces = [dataTrace, ...fitTraces];
   if (unassignedTrace) traces.push(unassignedTrace);
   if (missingTrace) traces.push(missingTrace);
+  if (comptonTrace) traces.push(comptonTrace);
   Plotly.newPlot('overviewPlot', traces, layout, {{ responsive: true }});
 }}
 
@@ -852,9 +967,12 @@ function drawCombined() {{
     legend: {{ x: 1.02, y: 1, font: {{ size: 9 }} }},
   }};
 
+  const comptonTraceCb = showComptonCombined ? _comptonTrace(isLog, yMax) : null;
+
   const tracesCb = [sigTrace, bgTrace, ...fitTraces];
   if (unassignedTraceCb) tracesCb.push(unassignedTraceCb);
   if (missingTraceCb) tracesCb.push(missingTraceCb);
+  if (comptonTraceCb) tracesCb.push(comptonTraceCb);
   Plotly.newPlot('combinedPlot', tracesCb, layout, {{ responsive: true }});
 }}
 
@@ -930,6 +1048,87 @@ function _fmtHalfLife(s) {{
   return (d / 365.25).toFixed(1) + ' y';
 }}
 
+function _fmtComptonPred(p) {{
+  if (!p) return '';
+  const kind = p.kind === 'edge' ? 'edge' : (p.kind === 'backscatter' ? 'backscatter' : String(p.kind || 'feature'));
+  let s = `<b>${{_esc(kind)}}</b> ${{_esc(_fmtNum(p.energy_keV, 2))}} keV ` +
+    `<span style="color:var(--text-secondary)">← ${{_esc(p.parent_id != null ? p.parent_id : '?')}} ` +
+    `(${{_esc(_fmtNum(p.parent_energy_keV, 2))}} keV)</span>`;
+  if (p.shadow && p.shadow.state) {{
+    s += ` <span style="color:var(--text-secondary)">[shadow: ${{_esc(p.shadow.state)}}` +
+      (p.shadow.reason ? ` — ${{_esc(p.shadow.reason)}}` : '') + ']</span>';
+  }}
+  return s;
+}}
+
+function _fmtComptonObs(o) {{
+  if (!o) return '';
+  const parts = [];
+  if (o.peak_id != null && o.peak_id !== '') {{
+    const known = PEAKS.some(p => p.name === o.peak_id);
+    parts.push(known ? _peakLink(o.peak_id) : _esc(o.peak_id));
+  }}
+  parts.push('E=' + _esc(_fmtNum(o.energy_keV, 2)) + ' keV');
+  if (o.offset_keV != null && isFinite(Number(o.offset_keV))) {{
+    const off = Number(o.offset_keV);
+    parts.push('Δ=' + (off >= 0 ? '+' : '') + off.toFixed(2) + ' keV');
+  }}
+  if (o.sigma_ratio != null && isFinite(Number(o.sigma_ratio))) {{
+    parts.push('σ/σ<sub>det</sub>=' + Number(o.sigma_ratio).toFixed(2));
+  }}
+  return parts.join(', ');
+}}
+
+function responseReview(r) {{
+  const rows = r.screening.map(p => {{
+    const decision = p.selected ? (r.mode === 'force' ? 'forced' : 'selected') :
+      !p.covered ? 'outside range' : !p.strong ? 'weak parent' : 'not selected';
+    const scores = ['continuum', 'edge', 'backscatter'].map(k =>
+      `<td>${{_fmtNum(p.scores[k], 1)}}${{p.indicators.includes(k) ? ' ✓' : ''}}</td>`).join('');
+    return `<tr><td>${{_esc(p.parent_id)}}</td><td>${{p.energy.toFixed(2)}}</td>` +
+      `<td>${{p.significance.toFixed(1)}}</td><td>${{(100*p.count_fraction).toFixed(1)}}%</td>` +
+      scores + `<td>${{decision}}</td></tr>`;
+  }}).join('');
+  const quality = r.plot ? ` · reduced χ² ${{r.chi2_red.toFixed(2)}}` : '';
+  const warning = r.status === 'poor_fit' ? '<b> Poor fit: inspect residuals; component areas are unreliable.</b>' : '';
+  const conflicts = Array.isArray(r.line_conflicts_keV) && r.line_conflicts_keV.length
+    ? '<div class="report-note"><b>Line-area conflicts</b> (local line area differs more than factor 2 from shadow reference; diagnostic only, not a basis for rejection): ' +
+      r.line_conflicts_keV.map(v => _esc(_fmtNum(v, 2))).join(', ') + ' keV</div>' : '';
+  const chi2diag = (isFinite(Number(r.baseline_chi2)) || isFinite(Number(r.chi2)))
+    ? `<div class="report-note">χ² diagnostic: baseline ${{_esc(_fmtNum(r.baseline_chi2, 2))}} vs joint ${{_esc(_fmtNum(r.chi2, 2))}}` +
+      (isFinite(Number(r.chi2_red)) ? ` (reduced ${{_esc(_fmtNum(r.chi2_red, 2))}})` : '') + '</div>' : '';
+  let counts = '';
+  if (r.component_counts && typeof r.component_counts === 'object') {{
+    const entries = Object.entries(r.component_counts);
+    if (entries.length) counts = '<details class="report-fold"><summary>Diagnostic component counts</summary>' +
+      '<table class="report-table"><thead><tr><th>Component</th><th>Counts</th></tr></thead><tbody>' +
+      entries.map(([name, value]) => `<tr><td>${{_esc(name)}}</td><td>${{_esc(_fmtNum(value, 2))}}</td></tr>`).join('') +
+      '</tbody></table></details>';
+  }}
+  return `<details class="report-fold" id="responseReview"><summary>Detector Response · ${{_esc(r.status)}}${{quality}}</summary>` +
+    `<div class="report-note">Semi-empirical shadow fit only; no activity corrections.${{warning}} ${{_esc(r.reason)}}<br>` +
+    'Screening scores are approximate contrasts, not detection probabilities. ✓ = threshold met. Parent IDs are provisional.</div>' +
+    conflicts + chi2diag +
+    '<table class="report-table"><thead><tr><th>Parent</th><th>keV</th><th>Area SNR</th><th>Count share</th>' +
+    '<th>Continuum</th><th>Edge</th><th>Backscatter</th><th>Decision</th></tr></thead>' +
+    `<tbody>${{rows}}</tbody></table>` + counts + (r.plot ? '<div id="responsePlot" style="height:550px"></div>' : '') + '</details>';
+}}
+
+function drawResponse(p) {{
+  const c = getPlotColors();
+  const trace = (name, y, color) => ({{name, x:p.energy_keV, y, mode:'lines', line:{{width:1.4, color}}}});
+  const traces = [trace('Measured net', p.net, c.text), trace('Joint model', p.total, '#ef5350')];
+  for (const [name, values] of Object.entries(p.components)) traces.push(trace(_esc(name), values));
+  traces.push({{...trace('Residual / σ', p.residual, '#26a69a'), yaxis:'y2'}});
+  Plotly.newPlot('responsePlot', traces, {{
+    paper_bgcolor:c.bg, plot_bgcolor:c.bg, font:{{color:c.text}}, margin:{{t:15,b:55,l:72,r:20}},
+    xaxis:{{title:'Energy (keV)', anchor:'y2', gridcolor:c.grid}},
+    yaxis:{{title:'Counts / channel', domain:[0.31,1], type:yScale, gridcolor:c.grid}},
+    yaxis2:{{title:'Residual / σ', domain:[0,0.24], gridcolor:c.grid, zeroline:true}},
+    legend:{{font:{{size:10}}}}, hovermode:'x unified'
+  }}, {{responsive:true}});
+}}
+
 function renderReport() {{
   const el = document.getElementById('reportBody');
   const R = REPORT || {{}};
@@ -965,6 +1164,10 @@ function renderReport() {{
     kv('Calibration', cal);
   }}
   html += '</div>';
+  if (R.reference_warnings && R.reference_warnings.length) {{
+    html += '<div class="report-summary-box report-fail" id="referenceWarnings"><b>Reference date warning</b><br>' +
+      R.reference_warnings.map(w => _esc(w.message)).join('<br>') + '</div>';
+  }}
 
   // Isotopes / dose
   html += '<h2>Isotopes &amp; Dose Rate</h2>';
@@ -979,9 +1182,9 @@ function renderReport() {{
         : '';
       html += `<tr${{rowAttrs}}><td class="peak-link">${{_esc(iso.isotope)}}</td><td>${{iso.n_lines}}</td><td>${{_peakLinks(lines)}}</td>` +
         `<td>${{_fmtSci(iso.activity)}} ± ${{_fmtSci(iso.activity_err)}}</td>` +
-        `<td>${{iso.dose.toExponential(3)}}</td><td>${{_fmtHalfLife(iso.half_life)}}</td></tr>`;
+        `<td>${{iso.dose.toExponential(3)}}${{iso.dose_err != null ? ' ± ' + _fmtSci(iso.dose_err) : ''}}</td><td>${{_fmtHalfLife(iso.half_life)}}</td></tr>`;
     }}
-    html += '</tbody></table>';
+    html += '</tbody></table><div class="report-note">Dose uncertainty shown reflects activity uncertainty only; dose coefficients and geometry add uncertainty.</div>';
     html += `<div class="report-summary-box">Total dose rate at ${{R.distance_cm != null ? R.distance_cm.toFixed(0) : '?'}} cm: <b>${{R.total_dose.toExponential(3)}} µSv/h</b>`;
     if (R.contact_dose != null) html += ` &nbsp;|&nbsp; Contact (1 cm): <b>${{R.contact_dose.toExponential(3)}} µSv/h</b>`;
     html += ` &nbsp;|&nbsp; Annual (×8760 h): <b>${{R.annual_dose_uSv.toFixed(2)}} µSv/y (${{(R.annual_dose_uSv / 1000).toFixed(4)}} mSv/y)</b></div>`;
@@ -998,7 +1201,7 @@ function renderReport() {{
     html += '<details class="report-fold">';
     html += `<summary>Expected Gamma Lines — ${{nMissing}} of ${{EL.length}} not observed</summary>`;
     html += `<div class="report-note" style="margin-bottom:6px">All gamma lines of identified isotopes with table probability ≥ ${{minRel}} % of the isotope's strongest line within the measured energy range. <b>${{nMissing}}</b> of <b>${{EL.length}}</b> lines not observed.<br>` +
-      `Observed A = activity in this peak (line emission activity from the peak fit); Expected A = isotope activity × line probability (expected activity in this peak).<br>` +
+      `Observed A = fitted peak activity × line probability (line-emission rate); Expected A = isotope activity × line probability (expected line-emission rate).<br>` +
       `<label style="cursor:pointer"><input type="checkbox" ${{showMissingExpectedOnly ? 'checked' : ''}} onchange="toggleExpectedLines(this)"> Show missing only</label></div>`;
     const statusLabels = {{missing: 'missing', observed: 'observed', blended: 'blended / unresolved', failed: 'fit failed', background: 'background-dominated', unassigned: 'unassigned peak'}};
     const fmtAct = (v, e) => {{
@@ -1028,10 +1231,10 @@ function renderReport() {{
   if (R.strl && R.strl.length) {{
     html += '<h2>StrlSchV Anlage 4 — Freigabeverechnung</h2>';
     html += `<div class="report-note" style="margin-bottom:6px">Sample mass: ${{R.mass_g != null ? R.mass_g.toFixed(1) : '?'}} g${{R.mass_source ? ' (' + _esc(R.mass_source) + ')' : ''}}</div>`;
-    html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Peaks</th><th>Activity (Bq)</th><th>±</th><th>Bq/g</th><th>FG Bq/g</th><th>Ratio</th><th>Status</th></tr></thead><tbody>';
+    html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Peaks</th><th>Activity (Bq)</th><th>±</th><th>Bq/g</th><th>FG Bq/g</th><th>Ratio ± error</th><th>Status</th></tr></thead><tbody>';
     for (const r of R.strl) {{
       const lim = r.bq_g_limit == null ? 'UL' : r.bq_g_limit.toExponential(1);
-      const ratio = r.ratio == null ? '—' : r.ratio.toFixed(4);
+      const ratio = r.ratio == null ? '—' : (_fmtSci(r.ratio) + (r.ratio_err != null ? ' ± ' + _fmtSci(r.ratio_err) : ''));
       const cls = r.status === 'FAIL' ? 'report-fail' : (r.status === 'OK' ? 'report-ok' : '');
       const lines = r.lines || [];
       const rowAttrs = lines.length
@@ -1043,10 +1246,56 @@ function renderReport() {{
     html += '</tbody></table>';
     const pass = R.strl_pass;
     const unlisted = R.strl_unlisted;
-    html += `<div class="report-summary-box">Summenformel (Bq/g): sum(Ci / FGi) = <b>${{R.strl_sum.toFixed(6)}}</b> &nbsp;—&nbsp; ` +
+    const sumErr = R.strl_sum_err != null ? ` ± ${{_fmtSci(R.strl_sum_err)}}` : '';
+    html += `<div class="report-summary-box">Summenformel (Bq/g): sum(Ci / FGi) = <b>${{R.strl_sum.toFixed(6)}}${{sumErr}}</b> &nbsp;—&nbsp; ` +
       (unlisted ? '<span class="report-fail">RESULT: MANUAL ASSESSMENT REQUIRED — isotope(s) not listed in StrlSchV Anlage 4</span>'
-        : (pass ? '<span class="report-ok">RESULT: PASS — Summe &lt; 1, uneingeschränkte Freigabe möglich</span>'
-                : '<span class="report-fail">RESULT: FAIL — Summe ≥ 1</span>')) + '</div>';
+        : pass === true ? '<span class="report-ok">RESULT: PASS — Summe &lt; 1, uneingeschränkte Freigabe möglich</span>'
+        : pass === false ? '<span class="report-fail">RESULT: FAIL — Summe ≥ 1</span>'
+        : '<span class="report-fail">RESULT: NOT EVALUATED — no efficiency activity or evaluable nuclides</span>') +
+      '<div class="report-note">Ratio and sum uncertainties reflect activity uncertainty only, propagated in quadrature assuming independent isotope estimates. Calibration, mass and threshold uncertainties are not included.</div>' + '</div>';
+  }}
+
+  const estimation = R.response_estimation;
+  if (estimation) {{
+    const full = estimation.method === 'full_spectrum';
+    html += '<h2>Activity estimation</h2><div class="report-note">' +
+      (full ? 'Calibrated full spectrum' : 'Photopeak estimates') + ' — ' +
+      _esc(estimation.reason) + (estimation.calibration_id ? ' · ' + _esc(estimation.calibration_id) : '') +
+      (estimation.fit && estimation.fit.chi2_red != null ? ' · reduced χ² ' + _fmtNum(estimation.fit.chi2_red, 2) : '') + '</div>';
+    if (full) {{
+      html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Photopeak Bq</th><th>Full-spectrum Bq</th><th>Photopeak µSv/h</th><th>Full-spectrum µSv/h</th></tr></thead><tbody>';
+      for (const iso of R.isotopes) {{
+        const previous = estimation.photopeaks[iso.isotope];
+        html += `<tr><td>${{_esc(iso.isotope)}}</td><td>${{_fmtSci(previous.activity)}}</td><td>${{_fmtSci(iso.activity)}}</td><td>${{_fmtSci(previous.dose)}}</td><td>${{_fmtSci(iso.dose)}}</td></tr>`;
+      }}
+      html += '</tbody></table><div class="report-note">Isotope totals use the calibrated fit. Individual peak rows remain independent line measurements. Dose uses all calibrated emissions once.</div>';
+    }}
+    if (estimation.local_decisions.length) {{
+      html += '<h3>Local continuum decisions</h3>';
+      for (const item of estimation.local_decisions) {{
+        const area = item.action === 'refit' ? ` · ${{_fmtNum(item.area_counts, 1)}} ± ${{_fmtNum(item.reported_area_error_counts ?? item.area_error_counts, 1)}} counts` : '';
+        html += `<div>${{_esc(item.peak_id)}} · ${{_fmtNum(item.energy_keV, 2)}} keV · ${{_esc(item.action)}}${{area}} · ${{_esc(item.reason)}}</div>`;
+      }}
+    }}
+  }}
+  if (R.detector_response) html += responseReview(R.detector_response);
+
+  // Compton review: kinematic predictions only, never detections
+  if (COMPTON.length) {{
+    html += '<details class="report-fold" id="comptonReview"><summary>Compton Review — predictions, not detections (' +
+      COMPTON.length + ' region' + (COMPTON.length === 1 ? '' : 's') + ')</summary>';
+    html += '<div class="report-note" style="margin-bottom:6px">Parent IDs refer to provisional fits, not confirmed isotopes. Δ is relative to the nearest matching prediction. Ambiguous regions merit review. Predictions alone never change results. Applied local decisions, if any, are listed under Activity estimation.</div>';
+    html += '<table class="report-table"><thead><tr><th>Region (keV)</th><th>State</th><th>Predictions (predicted, not fitted)</th><th>Observations</th><th>Reason</th></tr></thead><tbody>';
+    for (const rec of COMPTON) {{
+      const state = rec.state || 'predicted';
+      const cls = state === 'ambiguous' ? 'report-fail' : '';
+      const preds = (rec.predictions || []).map(_fmtComptonPred).filter(Boolean).join('<br>') || 'none';
+      const obs = (rec.observations || []).map(_fmtComptonObs).filter(Boolean).join('<br>') || 'none found';
+      html += `<tr><td>${{_esc(_fmtNum(rec.low_keV, 2))}}–${{_esc(_fmtNum(rec.high_keV, 2))}}</td>` +
+        `<td class="${{cls}}">${{_esc(state)}}</td><td>${{preds}}</td><td>${{obs}}</td>` +
+        `<td style="white-space:normal">${{_esc(rec.reason || '—')}}</td></tr>`;
+    }}
+    html += '</tbody></table></details>';
   }}
 
   // Peak fit table
@@ -1076,9 +1325,15 @@ function renderReport() {{
   if (R.auto_identified_isotopes && R.auto_identified_isotopes.length) {{
     notes.push('Auto-identified isotopes added to fit: ' + R.auto_identified_isotopes.join(', '));
   }}
+  if (R.single_line_identified_isotopes && R.single_line_identified_isotopes.length) {{
+    notes.push('Single-line identifications (no co-line confirmation; verify independently): ' + R.single_line_identified_isotopes.join(', '));
+  }}
   if (R.hidden_peaks && R.hidden_peaks.length) {{
     notes.push('Hidden background-dominated peaks (bg peak within resolution, signal ≤ 1.5× bg): ' +
       R.hidden_peaks.map(h => h.name + '@' + h.energy.toFixed(1) + ' keV').join(', '));
+  }}
+  if (COMPTON.length) {{
+    notes.push(`Compton Review: ${{COMPTON.length}} predicted regions.`);
   }}
   if (UNASSIGNED.length) {{
     notes.push('Unassigned significant peaks:');
@@ -1102,6 +1357,10 @@ function renderReport() {{
   }}
 
   el.innerHTML = html;
+  const response = document.getElementById('responseReview');
+  if (response && R.detector_response.plot) response.ontoggle = () => {{
+    if (response.open) drawResponse(R.detector_response.plot);
+  }};
   el.querySelectorAll('table.report-table').forEach(makeTableSortable);
 }}
 
