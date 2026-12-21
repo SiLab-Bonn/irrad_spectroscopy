@@ -26,6 +26,7 @@ from irrad_spectroscopy.spec_utils import (
     read_gcal,
     read_sample_distance,
     read_sample_mass,
+    read_metadata_reference_paths,
     read_geff,
     read_spe,
     rough_calibration_from_peaks,
@@ -1020,6 +1021,12 @@ def analyse_measurement(
         )
     # Find files
     signal_path, bg_detected = find_spe_files(folder)
+    (
+        metadata_calibration,
+        metadata_efficiency,
+        metadata_background,
+        metadata_background_defined,
+    ) = read_metadata_reference_paths(signal_path)
 
     # Resolve distance: explicit argument > folder metadata > config default
     distance_source = None
@@ -1052,7 +1059,18 @@ def analyse_measurement(
     background_auto = False
     background_delta_days = None
     background_info = None
-    if background_path is None and bg_detected is not None:
+    if background_path is None and metadata_background_defined:
+        # Metadata is authoritative: a path fixes the background; null/none
+        # explicitly requests no background subtraction.
+        if metadata_background is not None:
+            if not metadata_background.is_file():
+                raise FileNotFoundError(
+                    f"Metadata background file does not exist: {metadata_background}"
+                )
+            background_path = str(metadata_background)
+            background_info = "from metadata.yaml"
+        bg_detected = None
+    elif background_path is None and bg_detected is not None:
         background_path = str(bg_detected)
     elif background_path is None and auto_background:
         search_roots = [folder]
@@ -1074,7 +1092,23 @@ def analyse_measurement(
 
     # Auto-detect calibration
     geff_path = None
-    if calibration_path is None and not rough_calibration:
+    if calibration_path is None and metadata_calibration is not None:
+        if not metadata_calibration.is_file():
+            raise FileNotFoundError(
+                f"Metadata calibration file does not exist: {metadata_calibration}"
+            )
+        calibration_path = str(metadata_calibration)
+        if metadata_efficiency is not None:
+            if not metadata_efficiency.is_file():
+                raise FileNotFoundError(
+                    f"Metadata efficiency file does not exist: {metadata_efficiency}"
+                )
+            geff_path = metadata_efficiency
+        else:
+            geff_files = list(metadata_calibration.parent.glob("*.geff"))
+            if geff_files:
+                geff_path = geff_files[0]
+    elif calibration_path is None and not rough_calibration:
         # Search configured calibration directory names in cwd and near package.
         calib_names = cfg.get("paths", {}).get(
             "calibration_dirs", ["Caliibrations", "Calibration"]
@@ -1109,6 +1143,8 @@ def analyse_measurement(
             rough_calibration = True
     elif calibration_path is not None:
         # Manual calibration specified, look for matching .geff in same directory
+        if geff_path is None and metadata_efficiency is not None:
+            geff_path = metadata_efficiency if metadata_efficiency.is_file() else None
         gcal_dir = Path(calibration_path).parent
         geff_files = list(gcal_dir.glob("*.geff"))
         if geff_files:

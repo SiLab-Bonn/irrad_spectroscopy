@@ -1335,6 +1335,46 @@ def read_folder_metadata(spe_path):
     return {}, None
 
 
+def _metadata_reference(meta, folder, keys):
+    """Resolve the first present metadata reference, preserving explicit null."""
+    for key in keys:
+        if key not in meta:
+            continue
+        value = meta.get(key)
+        if value is None or str(value).strip().lower() in ("none", "null", ""):
+            return None, True
+        path = Path(str(value)).expanduser()
+        if not path.is_absolute():
+            path = (Path(folder) / path).resolve()
+        return path, True
+    return None, False
+
+
+def read_metadata_reference_paths(spe_path):
+    """Read optional calibration/efficiency/background overrides from metadata.
+
+    Returns ``(calibration_path, efficiency_path, background_path,
+    background_defined)``. Relative paths are resolved against the folder
+    containing ``metadata.yaml``. An explicit null or ``none`` for
+    ``background_file`` disables background subtraction; an absent key keeps
+    normal auto-selection.
+    """
+    meta, _ = read_folder_metadata(spe_path)
+    if not meta:
+        return None, None, None, False
+    folder = Path(spe_path).parent
+    calibration, _ = _metadata_reference(meta, folder, (
+        "calibration_file", "calibration_gcal", "calibration_path", "gcal_file"
+    ))
+    efficiency, _ = _metadata_reference(meta, folder, (
+        "efficiency_file", "calibration_geff", "efficiency_path", "geff_file"
+    ))
+    background, background_defined = _metadata_reference(meta, folder, (
+        "background_file", "background_path", "background_spectrum"
+    ))
+    return calibration, efficiency, background, background_defined
+
+
 def _mass_from_text_report(txt_path):
     """Extract 'Mass: <value> g' from a GammaVision text report."""
     try:

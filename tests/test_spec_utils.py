@@ -335,6 +335,33 @@ class TestFolderMetadata:
         assert dist == 20.0
         assert "metadata.yaml (created from HZ-1_D1_20cm.gxml)" == source
 
+    def test_metadata_calibration_background_references(self, tmp_path):
+        import yaml
+        from irrad_spectroscopy.spec_utils import read_metadata_reference_paths
+
+        spe = self._make(tmp_path)
+        cal_dir = tmp_path / "cal"
+        cal_dir.mkdir()
+        gcal = cal_dir / "x.gcal"
+        geff = cal_dir / "x.geff"
+        bg = tmp_path / "bg.Spe"
+        for path in (gcal, geff, bg):
+            path.touch()
+        (tmp_path / "metadata.yaml").write_text(yaml.safe_dump({
+            "calibration_file": "cal/x.gcal",
+            "efficiency_file": "cal/x.geff",
+            "background_file": "bg.Spe",
+        }))
+        calibration, efficiency, background, defined = read_metadata_reference_paths(spe)
+        assert calibration == gcal.resolve()
+        assert efficiency == geff.resolve()
+        assert background == bg.resolve()
+        assert defined is True
+
+        (tmp_path / "metadata.yaml").write_text(yaml.safe_dump({"background_file": None}))
+        _, _, background, defined = read_metadata_reference_paths(spe)
+        assert background is None and defined is True
+
     def test_multi_spectra_metadata_mapping(self, tmp_path):
         import yaml
         from irrad_spectroscopy.spec_utils import read_sample_mass, read_sample_distance
