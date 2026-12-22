@@ -191,8 +191,45 @@ def fluence_from_activity(isotope, activity, cross_section, molar_mass, sample_m
     return fluence
 
 
-def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, counts=None, energies=None):
-    """Calculate activity (Bq) and dose rate (uSv/h) for each peak and isotope.
+def currie_mda_counts(background_counts):
+    """Currie 95% detection-limit net counts for a background count B.
+
+    Uses the standard paired-blank form ``L_D = 2.71 + 4.65 * sqrt(B)``.
+    The detection limit is statistical only; efficiency/calibration and
+    geometry uncertainties are not included.
+    """
+    try:
+        b = float(background_counts)
+    except (TypeError, ValueError):
+        return 0.0
+    if not np.isfinite(b) or b < 0:
+        b = 0.0
+    return float(2.71 + 4.65 * np.sqrt(b))
+
+
+def combine_mda_bq(mdas):
+    """Combine independent per-line MDAs in inverse quadrature.
+
+    For independent detections limits this is the Gaussian combined detection
+    limit ``1 / sqrt(sum(1 / MDA_i^2))``.  Non-finite and non-positive values
+    are ignored; returns None when no valid MDA is available.
+    """
+    valid = []
+    for value in mdas or []:
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value) and value > 0:
+            valid.append(value)
+    if not valid:
+        return None
+    return float(1.0 / np.sqrt(sum(1.0 / (value * value) for value in valid)))
+
+
+def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, counts=None, energies=None,
+                                background_counts=None):
+    """Calculate activity (Bq), dose rate (uSv/h) and MDA for each peak.
 
     Parameters
     ----------
@@ -208,6 +245,10 @@ def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, count
         Raw count spectrum for proper uncertainty calculation
     energies : ndarray, optional
         Energy array corresponding to counts
+    background_counts : ndarray, optional
+        Background spectrum scaled to the signal live time on the same energy
+        grid as ``counts``. Used for the local Currie MDA. If omitted, the
+        fitted local background area under the peak is used instead.
 
     Returns
     -------
@@ -305,6 +346,24 @@ def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, count
             activity = 0
             activity_err = 0
 
+        # Currie 95% MDA from the background counts in the integration window.
+        # Prefer the scaled background spectrum; fall back to the fitted local
+        # continuum area when no background spectrum is available.
+        background_window_counts = max(float(bkg_area), 0.0)
+        if background_counts is not None and energies is not None:
+            bg_arr = np.asarray(background_counts, dtype=float)
+            e_arr = np.asarray(energies, dtype=float)
+            if bg_arr.shape == e_arr.shape:
+                bg_mask = (e_arr >= int_lims[0]) & (e_arr <= int_lims[1])
+                if np.any(bg_mask):
+                    background_window_counts = float(np.sum(bg_arr[bg_mask]))
+        background_window_counts = max(background_window_counts, 0.0)
+        mda_counts = currie_mda_counts(background_window_counts)
+        if eff > 0 and prob > 0 and sig_live and sig_live > 0:
+            mda_bq = mda_counts / (eff * prob * sig_live)
+        else:
+            mda_bq = None
+
         # Quality checks
         ratio = net_area / counting_net if counting_net > 0 else 0
         chi2_red = pk.get('peak_fit', {}).get('chi2_red', 999)
@@ -328,6 +387,9 @@ def calculate_activity_and_dose(found_peaks, eff_func, sig_live, distance, count
             'net_area_err': net_area_err,
             'counting_net': counting_net,
             'bkg_area': bkg_area,
+            'background_counts': float(background_window_counts),
+            'mda_counts': float(mda_counts),
+            'mda_bq': mda_bq,
             'total_counts': total_counts,
             'significance': significance,
             'efficiency': eff,

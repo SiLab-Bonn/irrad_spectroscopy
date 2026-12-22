@@ -28,12 +28,13 @@ finishing. HTML tests use Node when available to check generated JavaScript.
 Useful focused suites include `tests/test_analyse.py`, `tests/test_spec_utils.py`,
 `tests/test_config.py`, `tests/test_compton*pipeline.py`,
 `tests/test_response_*.py`, `tests/test_full_spectrum.py`,
-`tests/test_detector_response_*.py`, and `tests/test_strlschv_uncertainties.py`.
+`tests/test_detector_response_*.py`, `tests/test_strlschv_uncertainties.py`,
+`tests/test_laufzettel.py`, and `tests/test_mda.py`.
 
 Useful entry points:
 
 ```bash
-irrad-analyse-folder /path/to/measurement --output-dir /tmp/review
+irrad-analyse-folder /path/to/measurement --output /tmp/review
 python -m irrad_spectroscopy.cli --help
 python scripts/validate_compton_response.py
 python scripts/build_response_calibration.py manifest.yaml output.response.json
@@ -55,8 +56,8 @@ you do not overwrite the user's reference reports.
 - `hypothesis.py`: global NNLS isotope hypothesis. It uses fitted peak areas and
   can also use raw-count clusters for unmatched expected lines. Guard both
   paths when excluding a confirmed continuum region.
-- `physics.py`: activity/dose calculations. Activity is based on net peak area,
-  live time, efficiency `.geff`, and gamma probability.
+- `physics.py`: activity/dose calculations and MDA. Activity is based on net
+  peak area, live time, efficiency `.geff`, and gamma probability.
 - `strlschv.py`: release limits and Summenformel. Ratio/sum uncertainties are
   activity-only, quadrature, and assume independent estimates; do not present
   them as including calibration, mass, or threshold uncertainty.
@@ -68,6 +69,10 @@ you do not overwrite the user's reference reports.
 - `report.py` / `summary.py`: interactive HTML and overview reports. Treat all
   peak/feature names, strings, and numbers from analysis as untrusted when
   embedding in HTML/JS: use the existing `_json_for_script`/`_esc` helpers.
+- `laufzettel.py` and `templates/hiskp/`: HISKP Freimessung Laufzettel `.tex`
+  prefilling. Bundled templates must be included in `setup.py` package data and
+  `MANIFEST.in`; keep site-specific templates under a site subdirectory and
+  enable them through `report.laufzettel` in that site's config preset.
 - `compton.py`, `compton_fit.py`, `compton_response.py`: kinematic predictions,
   local edge models, and semi-empirical detector-response diagnostics.
 - `response_decisions.py`, `response_calibration.py`, `response_estimation.py`,
@@ -76,6 +81,30 @@ you do not overwrite the user's reference reports.
 - `tables/`: generated gamma, X-ray and StrlSchV tables; update via the scripts
   in `scripts/` rather than hand-editing unless the task is specifically a table
   correction.
+
+## Detector, background and MDA rules
+
+- **Header serial is authoritative for detector identity.** `detect_detector()`
+  must prefer the `.Spe` header `DETDESC# SN` mapping over the filename tag;
+  filename tags are only a fallback. Surface filename/header conflicts and
+  signal/background detector mismatches in results, CLI and HTML instead of
+  silently proceeding.
+- **Background autodiscovery must use the resolved detector**, and an explicit
+  `background_file` in `metadata.yaml` is authoritative (including `null` to
+  disable subtraction). Always report the median channel ratio
+  `signal / live-time-scaled background` (`background_ratio`) and warn/highlight
+  when it falls outside `report.background_mismatch.ratio_min/max`.
+- **MDA is statistical Currie 95% only.** Per line:
+  `L_D = 2.71 + 4.65 * sqrt(B)` using background counts in the peak integration
+  window (scaled background spectrum, fallback fitted local continuum), then
+  `MDA_Bq = L_D / (efficiency * probability * live_time)`. Isotope MDA combines
+  independent per-line MDAs in inverse quadrature:
+  `1 / sqrt(sum(1 / MDA_i²))`. Do not imply calibration, geometry or systematic
+  uncertainties are included.
+- **Below-MDA reporting.** Do not silently drop below-MDA isotopes from review
+  reports. HTML de-emphasizes (greys) them; the `.tex` Laufzettel keeps an
+  isotope if `activity > MDA` or `MDA/g > unrestricted release limit` (or if
+  MDA/limit information is missing).
 
 ## Scientific invariants and safety rules
 

@@ -155,3 +155,27 @@ class TestNaturalBackground:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_background_consistency_warning_uses_median():
+    from irrad_spectroscopy.analyse import background_consistency_warning
+
+    warning, ratio = background_consistency_warning([100, 100, 100], [100, 100, 100])
+    assert warning is None
+    assert ratio == pytest.approx(1.0)
+
+    # A sharp peak should not drag a median-based ratio into a false mismatch.
+    warning, ratio = background_consistency_warning(
+        [100, 100, 100, 1000], [100, 100, 100, 100]
+    )
+    assert ratio == pytest.approx(1.0)
+    assert warning is None
+
+    warning, ratio = background_consistency_warning(
+        [200, 200, 200], [100, 100, 100]
+    )
+    assert ratio == pytest.approx(2.0)
+    assert warning is not None and "median" in warning
+
+    warning, ratio = background_consistency_warning(None, None)
+    assert warning is None and ratio is None

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import numpy as np
 from irrad_spectroscopy.analyse import analyse_measurement, DEFAULT_ISOTOPES, NATURAL_BACKGROUND
+from irrad_spectroscopy.physics import combine_mda_bq
 from irrad_spectroscopy.plotting import plot_signal_vs_background, plot_fitted, plot_raw, plot_net, plot_combined
 from irrad_spectroscopy.utils import Tee
 from irrad_spectroscopy.spec_utils import read_spe
@@ -366,6 +367,15 @@ def _process_folder(folder, args):
             else:
                 print(f"  Background: {bg_name}")
         print(f"  Detector: {results['detector'] or 'unknown'}")
+        if results.get('detector_warning'):
+            print(f"  WARNING: {results['detector_warning']}")
+        if results.get('background_ratio') is not None:
+            print(
+                "  Background ratio (median signal/scaled bg): "
+                f"{results['background_ratio']:.3f}"
+            )
+        if results.get('background_warning'):
+            print(f"  WARNING: {results['background_warning']}")
         if results.get('background_auto') and not results['detector']:
             print("  WARNING: detector could not be detected from the file name — background was")
             print("           selected by measurement date only; check it with --background/-b")
@@ -520,6 +530,7 @@ def _process_folder(folder, args):
             plot_file_combined, show=args.show,
             title=f"{prefix} Signal + Background",
             found_peaks=results['found_peaks'], scale=results['scale'],
+            activities=results.get('activities'),
         )
 
         # Print peaks
@@ -616,9 +627,36 @@ def _process_folder(folder, args):
         plot_fitted(
             sig_energies, net_counts, found_peaks, bkg, plot_file_fit,
             show=args.show, title=f"{prefix} — Background-Subtracted Spectrum with Peak Fits",
+            activities=results.get('activities'),
         )
 
         print(f"\nInteractive peak review: {os.path.relpath(results['report_file'])}")
+
+        try:
+            lz_cfg = get_config().get("report", {}).get("laufzettel", {}) or {}
+        except Exception:
+            lz_cfg = {}
+        if lz_cfg.get("enabled"):
+            from irrad_spectroscopy.laufzettel import generate_laufzettel
+
+            try:
+                laufzettel_path = generate_laufzettel(
+                    results,
+                    output_path=output_dir / f"{prefix}_Laufzettel.tex",
+                    config=get_config(),
+                )
+                print(
+                    f"Freimessung Laufzettel: "
+                    f"{os.path.relpath(laufzettel_path)}"
+                )
+                pdf_path = laufzettel_path.with_suffix(".pdf")
+                if pdf_path.is_file():
+                    print(
+                        f"Freimessung Laufzettel PDF: "
+                        f"{os.path.relpath(pdf_path)}"
+                    )
+            except Exception as exc:
+                print(f"  WARNING: could not generate Freimessung Laufzettel: {exc}")
 
         # Activity and dose results
         if results['has_efficiency']:
@@ -629,8 +667,8 @@ def _process_folder(folder, args):
             print(f"  ACTIVITY AND DOSE RATE ESTIMATES  (distance: {results['distance_cm']:.0f} cm)")
             print(f"{'='*100}")
             print(f"  {'Peak':<22s} {'E (keV)':>8s} {'Fit':>10s} {'Count':>10s} {'Ratio':>6s} {'Signif':>7s} "
-                  f"{'χ²':>6s} {'Quality':>9s} {'Activity (Bq)':>15s} {'Dose (uSv/h)':>14s} {'Fit status':>10s}")
-            print(f"  {'-'*22} {'-'*8} {'-'*10} {'-'*10} {'-'*6} {'-'*7} {'-'*6} {'-'*9} {'-'*15} {'-'*14} {'-'*10}")
+                  f"{'χ²':>6s} {'Quality':>9s} {'Activity (Bq)':>15s} {'MDA (Bq)':>12s} {'Dose (uSv/h)':>14s} {'Fit status':>10s}")
+            print(f"  {'-'*22} {'-'*8} {'-'*10} {'-'*10} {'-'*6} {'-'*7} {'-'*6} {'-'*9} {'-'*15} {'-'*12} {'-'*14} {'-'*10}")
 
             for name in sorted(activities.keys(), key=lambda x: activities[x]['energy']):
                 a = activities[name]
@@ -640,11 +678,13 @@ def _process_folder(folder, args):
                     q = a.get('quality', {})
                     q_str = f"χ{'✓' if q.get('chi2') else '✗'}σ{'✓' if q.get('sigma') else '✗'}R{'✓' if q.get('ratio') else '✗'}S{'✓' if q.get('significance') else '✗'}"
                     status = "PASS" if q.get('pass', False) else "FAIL"
+                    mda = a.get('mda_bq')
+                    mda_str = f"{mda:12.2e}" if mda is not None else f"{'n/a':>12s}"
                     print(f"  {name:<22s} {a['energy']:8.2f} {a['net_area']:10.0f} "
                           f"{a['counting_net']:10.0f} {ratio:6.2f} {a['significance']:7.1f} "
                           f"{a.get('chi2_red', 0):6.2f} {q_str:>9s} "
                           f"{a['activity']:10.2e} +/- {a['activity_err']:.2e} "
-                          f"{d:14.6f} {status:>10s}")
+                          f"{mda_str} {d:14.6f} {status:>10s}")
 
             # Isotopes: prefer the global hypothesis-fit result computed by
             # analyse_measurement; fall back to weighted per-line mean.
@@ -742,18 +782,37 @@ def _process_folder(folder, args):
                 print(f"  STRLSCHV ANLAGE 4 — FREIGABEBERECHNUNG")
                 print(f"  Sample mass: {results['mass_g']:.1f} g ({results.get('mass_source', 'unknown')})")
                 print(f"{'='*90}")
-                print(f"  {'Isotope':<14s} {'Activity (Bq)':>14s} {'+/-':>10s} {'Bq/g':>12s} "
-                      f"{'FG Bq/g':>10s} {'Ratio':>8s} {'Status':>10s}")
-                print(f"  {'-'*14} {'-'*14} {'-'*10} {'-'*12} {'-'*10} {'-'*8} {'-'*10}")
+                print(f"  {'Isotope':<14s} {'Activity ± err (Bq)':>25s} {'Bq/g':>12s} "
+                      f"{'MDA/g':>10s} {'FG Bq/g':>10s} {'Ratio':>8s} {'Status':>10s}")
+                print(f"  {'-'*14} {'-'*25} {'-'*12} {'-'*10} {'-'*10} {'-'*8} {'-'*10}")
     
                 for iso in sorted(strl_results.keys()):
                     r = strl_results[iso]
                     if r['activity'] <= 0:
                         continue
                     act_err = iso_activity_filtered.get(iso, {}).get('activity_err', 0)
+                    # Recompute isotope MDA/g from the same per-line definition
+                    # used by the HTML report.
+                    mdas = []
+                    for line_name in iso_activity_filtered.get(iso, {}).get('lines', []):
+                        mda = (activities.get(line_name) or {}).get('mda_bq')
+                        try:
+                            mda = float(mda)
+                        except (TypeError, ValueError):
+                            continue
+                        if np.isfinite(mda) and mda > 0:
+                            mdas.append(mda)
+                    iso_mda = combine_mda_bq(mdas)
+                    mda_per_g = (
+                        iso_mda / float(results['mass_g'])
+                        if iso_mda is not None and float(results['mass_g']) > 0
+                        else None
+                    )
+                    mda_g_str = f"{mda_per_g:10.2e}" if mda_per_g is not None else f"{'n/a':>10s}"
+                    act_str = f"{r['activity']:10.2e} +/- {act_err:.2e}"
                     if not r['in_table']:
-                        print(f"  {iso:<14s} {r['activity']:14.2e} {act_err:10.2e} {r['Bq_g']:12.2e} "
-                              f"{'n/a':>10s} {'n/a':>8s} {'NOT LISTED':>10s}")
+                        print(f"  {iso:<14s} {act_str:>25s} {r['Bq_g']:12.2e} "
+                              f"{mda_g_str} {'n/a':>10s} {'n/a':>8s} {'NOT LISTED':>10s}")
                     else:
                         fg_bg = f"{r['Bq_g_limit']:.1e}" if r['Bq_g_limit'] != float('inf') else "UL"
                         if r['Bq_g_limit'] == float('inf'):
@@ -762,8 +821,8 @@ def _process_folder(folder, args):
                             status = 'FAIL'
                         else:
                             status = 'OK'
-                        print(f"  {iso:<14s} {r['activity']:14.2e} {act_err:10.2e} {r['Bq_g']:12.2e} "
-                              f"{fg_bg:>10s} {r['ratio_Bq_g']:8.4f} {status:>10s}")
+                        print(f"  {iso:<14s} {act_str:>25s} {r['Bq_g']:12.2e} "
+                              f"{mda_g_str} {fg_bg:>10s} {r['ratio_Bq_g']:8.4f} {status:>10s}")
     
                 unlisted = any(
                     (not r['in_table']) and r['activity'] > 0
@@ -797,6 +856,8 @@ def _process_folder(folder, args):
                 net_area = float(np.sum(net_counts[ch_range]))
                 print(f"  {name:<22s} {mu:8.2f} {net_area:10.0f} {'-':>10s} {'-':>6s} {height:7.1f} "
                       f"{pk['peak_fit'].get('chi2_red', 0):6.2f}")
+
+        print(f"\nHTML report: {Path(results['report_file']).resolve()}")
 
     finally:
         sys.stdout = tee.orig

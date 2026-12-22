@@ -13,10 +13,11 @@ from irrad_spectroscopy.response_decisions import response_decisions
 from irrad_spectroscopy.response_estimation import apply_local_decisions, calibrated_estimate
 from irrad_spectroscopy.config import DEFAULT_CONFIG, get_config
 from irrad_spectroscopy.hypothesis import solve_isotope_hypotheses
-from irrad_spectroscopy.physics import calculate_activity_and_dose, gamma_dose_rate
+from irrad_spectroscopy.physics import calculate_activity_and_dose, combine_mda_bq, gamma_dose_rate
 from irrad_spectroscopy.report import generate_peak_report
 from irrad_spectroscopy.spec_utils import (
     detect_detector,
+    detector_mismatch,
     find_background_near,
     find_best_calibration,
     find_spe_files,
@@ -78,6 +79,39 @@ DEFAULT_ISOTOPES = [
     "82_Br",
     "122_Sb",
 ]  # kept for backwards compatibility; active default is config isotopes.search
+
+
+def background_consistency_warning(sig_counts, bg_scaled, ratio_min=0.67, ratio_max=1.5):
+    """Return (warning_or_none, median_ratio) for signal vs scaled background.
+
+    The median of per-channel ``signal / scaled background`` is robust against
+    sharp sample peaks.  Channels where either value is zero/non-finite are
+    ignored.
+    """
+    if sig_counts is None or bg_scaled is None:
+        return None, None
+    sig_arr = np.asarray(sig_counts, dtype=float)
+    bg_arr = np.asarray(bg_scaled, dtype=float)
+    if sig_arr.shape != bg_arr.shape or sig_arr.size == 0:
+        return None, None
+    mask = (
+        np.isfinite(sig_arr)
+        & np.isfinite(bg_arr)
+        & (sig_arr > 0)
+        & (bg_arr > 0)
+    )
+    if not np.any(mask):
+        return None, None
+    ratio = float(np.median(sig_arr[mask] / bg_arr[mask]))
+    if ratio < ratio_min or ratio > ratio_max:
+        warning = (
+            f"Scaled background differs strongly from signal: median count "
+            f"ratio signal/background = {ratio:.2f} (expected roughly 1 in "
+            f"peak-free continuum). Check detector, background selection and "
+            f"sample self-absorption/Compton contribution."
+        )
+        return warning, ratio
+    return None, ratio
 
 
 def is_background_dominated_peak(
@@ -1085,9 +1119,20 @@ def analyse_measurement(
             background_info = bg_info
             background_auto = True
 
-    # Detect detector
+    # Detect detector (header serial is authoritative; filename only fallback)
     if detector is None:
         detector = detect_detector(signal_path)
+    detector_warning = detector_mismatch(signal_path, detector)
+    if background_path is not None:
+        bg_detector = detect_detector(background_path)
+        if detector and bg_detector and bg_detector != detector:
+            msg = (
+                f"Background detector {bg_detector} differs from signal "
+                f"detector {detector}."
+            )
+            detector_warning = (
+                f"{detector_warning} {msg}" if detector_warning else msg
+            )
     meas_date = get_measurement_date(signal_path)
 
     # Auto-detect calibration
@@ -1246,6 +1291,16 @@ def analyse_measurement(
         _var_net = sig_counts.astype(float)
     net_counts_err = np.sqrt(np.maximum(_var_net, 1.0))
 
+    bg_mismatch_cfg = cfg.get("report", {}).get("background_mismatch", {})
+    if not isinstance(bg_mismatch_cfg, dict):
+        bg_mismatch_cfg = {}
+    background_warning, background_ratio = background_consistency_warning(
+        sig_counts if background_path is not None else None,
+        bg_scaled if background_path is not None else None,
+        ratio_min=float(bg_mismatch_cfg.get("ratio_min", 0.67)),
+        ratio_max=float(bg_mismatch_cfg.get("ratio_max", 1.5)),
+    )
+
     if quick:
         return {
             "folder": folder,
@@ -1256,7 +1311,10 @@ def analyse_measurement(
             "calibration_delta_days": calibration_delta_days,
             "reference_warnings": reference_warnings,
             "background_info": background_info,
+            "background_warning": background_warning,
+            "background_ratio": background_ratio,
             "detector": detector,
+            "detector_warning": detector_warning,
             "measurement_date": meas_date,
             "geff_path": geff_path,
             "energy_cal": energy_cal,
@@ -1432,6 +1490,7 @@ def analyse_measurement(
             distance,
             counts=net_counts,
             energies=sig_energies,
+            background_counts=bg_scaled,
         )
 
         # Failed peak fits that coincide with X-ray fluorescence lines (e.g.
@@ -1598,6 +1657,8 @@ def analyse_measurement(
                 corr = 1.0 / g
                 act_info["activity"] = float(act_info.get("activity", 0.0)) * corr
                 act_info["activity_err"] = float(act_info.get("activity_err", 0.0)) * corr
+                if act_info.get("mda_bq") is not None:
+                    act_info["mda_bq"] = float(act_info["mda_bq"]) * corr
                 act_info["spatial_factor"] = corr
                 act_info["spatial_G"] = g
                 if name in dose_rates:
@@ -2057,6 +2118,7 @@ def analyse_measurement(
                         distance,
                         counts=net_counts,
                         energies=sig_energies,
+                        background_counts=bg_scaled,
                     )
                 except Exception:
                     found_peaks.pop(_key, None)
@@ -2066,6 +2128,8 @@ def analyse_measurement(
                     if _key in _new_act:
                         _new_act[_key]["activity"] = float(_new_act[_key].get("activity", 0.0)) * _corr
                         _new_act[_key]["activity_err"] = float(_new_act[_key].get("activity_err", 0.0)) * _corr
+                        if _new_act[_key].get("mda_bq") is not None:
+                            _new_act[_key]["mda_bq"] = float(_new_act[_key]["mda_bq"]) * _corr
                         _new_act[_key]["spatial_factor"] = _corr
                         _new_act[_key]["spatial_G"] = _g
                     if _key in _new_dose:
@@ -2102,15 +2166,33 @@ def analyse_measurement(
     if regulatory_backend == 'strlschv_de' and has_efficiency and activities:
         strl_results, sum_bg_ratio = check_strlschv(iso_activity_filtered, mass)
 
+    def _isotope_mda_bq(lines):
+        """Inverse-quadrature combined per-line MDA among fitted lines."""
+        mdas = []
+        for line_name in lines or []:
+            act_info = activities.get(line_name) or {}
+            mda = act_info.get("mda_bq")
+            try:
+                mda = float(mda)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(mda) and mda > 0:
+                mdas.append(mda)
+        return combine_mda_bq(mdas)
+
     iso_summary = []
     for iso in sorted(iso_activity_filtered):
         info = iso_activity_filtered[iso]
+        iso_mda = _isotope_mda_bq(info["lines"])
+        iso_activity = float(info["activity"])
         iso_summary.append(
             {
                 "isotope": iso,
                 "n_lines": len(info["lines"]),
-                "activity": float(info["activity"]),
+                "activity": iso_activity,
                 "activity_err": float(info["activity_err"]),
+                "mda_bq": iso_mda,
+                "below_mda": bool(iso_mda is not None and iso_activity < iso_mda),
                 "dose": float(iso_dose_filtered.get(iso, 0.0)),
                 # Activity-only uncertainty; dose coefficients and geometry
                 # have additional uncertainties not represented here.
@@ -2260,6 +2342,13 @@ def analyse_measurement(
                 }
             )
 
+    expected_counts = {}
+    for el in expected_lines:
+        iso_key = el.get("isotope")
+        expected_counts[iso_key] = expected_counts.get(iso_key, 0) + 1
+    for entry in iso_summary:
+        entry["n_expected_lines"] = int(expected_counts.get(entry["isotope"], 0))
+
     strl_rows = []
     strl_unlisted = False
     for iso in sorted(strl_results):
@@ -2276,12 +2365,25 @@ def analyse_measurement(
         bq_g_limit = r["Bq_g_limit"]
         if bq_g_limit == float("inf"):
             bq_g_limit = None
+        iso_lines = list(iso_activity_filtered.get(iso, {}).get("lines", []))
+        iso_mda = _isotope_mda_bq(iso_lines)
+        mass_g = float(mass)
+        iso_mda_bq_g = (
+            float(iso_mda) / mass_g
+            if iso_mda is not None and mass_g > 0
+            else None
+        )
         strl_rows.append(
             {
                 "isotope": iso,
                 "activity": float(r["activity"]),
                 "activity_err": float(
                     iso_activity_filtered.get(iso, {}).get("activity_err", 0.0)
+                ),
+                "mda_bq": iso_mda,
+                "mda_bq_g": iso_mda_bq_g,
+                "below_mda": bool(
+                    iso_mda is not None and float(r["activity"]) < iso_mda
                 ),
                 "bq_g": float(r["Bq_g"]),
                 "bq_g_limit": None if bq_g_limit is None else float(bq_g_limit),
@@ -2290,7 +2392,7 @@ def analyse_measurement(
                               else float(r["ratio_Bq_g_err"])),
                 "in_table": bool(r["in_table"]),
                 "status": status,
-                "lines": list(iso_activity_filtered.get(iso, {}).get("lines", [])),
+                "lines": iso_lines,
             }
         )
 
@@ -2314,6 +2416,9 @@ def analyse_measurement(
         "background_auto": bool(background_auto),
         "background_info": background_info,
         "detector": detector,
+        "detector_warning": detector_warning,
+        "background_warning": background_warning,
+        "background_ratio": background_ratio,
         "measurement_date": (
             meas_date.strftime("%Y-%m-%d %H:%M") if meas_date else None
         ),
@@ -2380,6 +2485,9 @@ def analyse_measurement(
         "reference_warnings": reference_warnings,
         "background_info": background_info,
         "detector": detector,
+        "detector_warning": detector_warning,
+        "background_warning": background_warning,
+        "background_ratio": background_ratio,
         "measurement_date": meas_date,
         "geff_path": geff_path,
         "energy_cal": energy_cal,

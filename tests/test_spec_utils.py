@@ -418,3 +418,65 @@ class TestBackgroundAndSignalSelection:
         assert bg == earlier
         assert delta < 0
         assert "from Untergrund/D5" in info
+
+
+class TestDetectorHeaderAuthority:
+    """Header serial wins over a misleading filename detector tag."""
+
+    def test_header_serial_overrides_filename_tag(self, tmp_path):
+        from irrad_spectroscopy.config import load_config, reset_config
+
+        spe_file = tmp_path / "sample-D1-20cm.Spe"
+        spe_file.write_text(
+            "$SPEC_REM:\n"
+            "DET# 6\n"
+            "DETDESC# LAPTOP Model 928 SN 18066048\n"
+            "$DATA:\n0 10\n"
+        )
+        load_config("hiskp")
+        try:
+            assert detect_detector(spe_file) == "D5"
+            from irrad_spectroscopy.spec_utils import detector_mismatch
+
+            msg = detector_mismatch(spe_file)
+            assert "filename says D1" in msg
+            assert "identifies D5" in msg
+        finally:
+            reset_config()
+
+    def test_background_autodiscovery_uses_header_detector(self, tmp_path):
+        from irrad_spectroscopy.config import load_config, reset_config
+        from irrad_spectroscopy.spec_utils import find_background_near
+
+        meas = tmp_path / "meas"
+        meas.mkdir()
+        signal = meas / "HZ-260205-D1-20cm.Spe"
+        signal.write_text(
+            "$SPEC_REM:\nDET# 6\n"
+            "DETDESC# LAPTOP Model 928 SN 18066048\n"
+            "$DATE_MEA:\n02/05/2026 17:15:25\n"
+            "$MEAS_TIM:\n100.0 100.0\n$DATA:\n0 10\n"
+        )
+        d1 = tmp_path / "Untergrund" / "D1"
+        d5 = tmp_path / "Untergrund" / "D5"
+        d1.mkdir(parents=True)
+        d5.mkdir(parents=True)
+        (d1 / "bg_D1.Spe").write_text(
+            "$SPEC_REM:\nDET# 5\n"
+            "DETDESC# DESKTOP Model 928 SN 18066047\n"
+            "$DATE_MEA:\n01/30/2026 16:05:21\n"
+            "$MEAS_TIM:\n100.0 100.0\n$DATA:\n0 10\n"
+        )
+        (d5 / "bg_D5.Spe").write_text(
+            "$SPEC_REM:\nDET# 6\n"
+            "DETDESC# LAPTOP Model 928 SN 18066048\n"
+            "$DATE_MEA:\n01/16/2026 16:10:35\n"
+            "$MEAS_TIM:\n100.0 100.0\n$DATA:\n0 10\n"
+        )
+        load_config("hiskp")
+        try:
+            bg, delta, info = find_background_near(signal)
+            assert bg.name == "bg_D5.Spe"
+            assert "Untergrund/D5" in info
+        finally:
+            reset_config()

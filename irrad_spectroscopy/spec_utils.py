@@ -65,37 +65,83 @@ def _detector_from_header(spe_path):
     return detector, serial
 
 
-def detect_detector(spe_path):
-    """Detect the detector from the .Spe filename or header.
-
-    The filename is checked first (``_D1``/``-D1``, ``_D5``/``-D5``, ...).  If the
-    filename carries no detector tag (e.g. ``SID-007a-SiLAB-LHCb-gluetesti.Spe``),
-    fall back to the ``DET#`` / ``DETDESC#`` fields in the file header, using the
-    detector serial number.
-
-    Parameters
-    ----------
-    spe_path : str or Path
-        Path to the .Spe file
-
-    Returns
-    -------
-    str or None
-        Detector identifier (e.g. 'D1', 'D5') or None if not detected
-    """
+def _detector_from_filename(spe_path):
+    """Return the detector tag embedded in the filename, if any."""
     name = Path(spe_path).stem.upper()
     pattern = get_config().get("paths", {}).get(
         "detector_name_regex", r"(?:^|[_-])(D\d+)(?:[_-]|$)"
     )
     m = re.search(pattern, name, re.IGNORECASE)
-    if m:
-        raw = m.group(1)
-        for det_name in get_config().get("detectors", {}):
-            if det_name.lower() == raw.lower():
-                return det_name
-        return raw.upper()
-    detector, _ = _detector_from_header(spe_path)
-    return detector
+    if not m:
+        return None
+    raw = m.group(1)
+    for det_name in get_config().get("detectors", {}):
+        if det_name.lower() == raw.lower():
+            return det_name
+    return raw.upper()
+
+
+def detect_detector(spe_path):
+    """Detect the detector, preferring the .Spe header serial number.
+
+    The header ``$SPEC_REM`` ``DETDESC#`` serial is the authoritative hardware
+    identifier.  If it maps to a configured detector, it wins over the filename
+    tag; a filename/header conflict is logged.  The filename tag is used only
+    when the header carries no usable detector identity.
+    """
+    filename_detector = _detector_from_filename(spe_path)
+    header_detector, serial = _detector_from_header(spe_path)
+    if header_detector is not None:
+        if filename_detector and filename_detector != header_detector:
+            logger.debug(
+                "Detector mismatch for %s: filename says %s, header serial %s "
+                "identifies %s; using %s",
+                Path(spe_path).name,
+                filename_detector,
+                serial or "?",
+                header_detector,
+                header_detector,
+            )
+        return header_detector
+    return filename_detector
+
+
+def detector_mismatch(spe_path, chosen_detector=None):
+    """Return a human-readable mismatch warning, or None.
+
+    Checks filename vs header detector, and (when an explicit detector was
+    requested) requested detector vs header detector.
+    """
+    filename_detector = _detector_from_filename(spe_path)
+    header_detector, serial = _detector_from_header(spe_path)
+    chosen = (
+        chosen_detector
+        if chosen_detector is not None
+        else detect_detector(spe_path)
+    )
+    header_desc = (
+        f"serial {serial}" if serial else "header"
+    )
+    if (
+        filename_detector
+        and header_detector
+        and filename_detector != header_detector
+        and (chosen_detector is None or chosen_detector == header_detector)
+    ):
+        return (
+            f"Detector mismatch: filename says {filename_detector}, but .Spe "
+            f"header ({header_desc}) identifies {header_detector}; using {chosen}."
+        )
+    if (
+        chosen_detector is not None
+        and header_detector
+        and chosen_detector != header_detector
+    ):
+        return (
+            f"Detector mismatch: requested detector {chosen_detector}, but .Spe "
+            f"header ({header_desc}) identifies {header_detector}."
+        )
+    return None
 
 
 def get_measurement_date(spe_path):

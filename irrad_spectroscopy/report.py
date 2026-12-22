@@ -134,6 +134,8 @@ def generate_peak_report(
             "probability": round(act.get("probability", 0) * 100, 2),
             "activity": act.get("activity", 0),
             "activity_err": act.get("activity_err", 0),
+            "mda_bq": act.get("mda_bq"),
+            "mda_counts": act.get("mda_counts"),
             "dose": dose_rates.get(name, 0),
             "bkg_area": round(act.get("bkg_area", 0), 1),
             "chi2_red": round(act.get("chi2_red", 0), 2),
@@ -328,6 +330,7 @@ def _build_html(peaks_data, overview, combined, title, unassigned_peaks=None, su
   .report-note {{ font-size: 0.84em; color: var(--text-secondary); white-space: pre-wrap; }}
   .report-ok {{ color: var(--text-ok); font-weight: 600; }}
   .report-fail {{ color: var(--text-accent); font-weight: 600; }}
+  .report-below-mda {{ opacity: 0.45; filter: grayscale(1); }}
   .report-summary-box {{ display: inline-block; margin-top: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-secondary); font-size: 0.9em; }}
   details.report-fold {{ margin: 18px 0 8px; }}
   details.report-fold > summary {{ color: var(--text-accent); font-size: 1.05em; cursor: pointer; border-bottom: 1px solid var(--border); padding-bottom: 4px; user-select: none; }}
@@ -500,6 +503,51 @@ function _comptonHover(p) {{
   }}
   if (p.reason) s += `<br>${{_esc(p.reason)}}`;
   return s;
+}}
+
+function _nearestY(xs, ys, energy) {{
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < xs.length; i++) {{
+    const d = Math.abs(xs[i] - energy);
+    if (d < bestD) {{ bestD = d; best = ys[i]; }}
+  }}
+  return Math.max(Number(best) || 0, 1);
+}}
+
+function _aboveMdaPeaks() {{
+  return PEAKS.filter(p =>
+    p.mda_bq != null && isFinite(Number(p.mda_bq)) &&
+    p.activity != null && isFinite(Number(p.activity)) &&
+    Number(p.activity) > Number(p.mda_bq)
+  );
+}}
+
+function _aboveMdaHover(p) {{
+  const ratio = Number(p.mda_bq) > 0 ? Number(p.activity) / Number(p.mda_bq) : null;
+  return `<b>${{_esc(p.name)}}</b><br>` +
+    `Energy: ${{_esc(_fmtNum(p.energy, 2))}} keV<br>` +
+    `Activity: ${{_esc(_fmtSci(p.activity))}} Bq<br>` +
+    `MDA (95%): ${{_esc(_fmtSci(p.mda_bq))}} Bq` +
+    (ratio != null ? `<br>Activity / MDA: ${{_esc(_fmtNum(ratio, 2))}}` : '');
+}}
+
+function _aboveMdaTrace(xs, ys) {{
+  const above = _aboveMdaPeaks();
+  if (!above.length) return null;
+  return {{
+    x: above.map(p => p.energy),
+    y: above.map(p => _nearestY(xs, ys, p.energy)),
+    mode: 'markers',
+    name: 'Peaks above MDA',
+    marker: {{
+      color: '#00bcd4',
+      size: 9,
+      symbol: 'circle',
+      line: {{ color: '#ffffff', width: 1 }},
+    }},
+    text: above.map(p => _aboveMdaHover(p)),
+    hovertemplate: '%{{text}}<extra></extra>',
+  }};
 }}
 
 function _comptonTrace(isLog, yMax) {{
@@ -814,8 +862,10 @@ function drawOverviewFiltered(showFailed) {{
   }};
 
   const comptonTrace = showComptonOverview ? _comptonTrace(isLog, yMax) : null;
+  const aboveMdaTrace = _aboveMdaTrace(ovX, ovY);
 
   const traces = [dataTrace, ...fitTraces];
+  if (aboveMdaTrace) traces.push(aboveMdaTrace);
   if (unassignedTrace) traces.push(unassignedTrace);
   if (missingTrace) traces.push(missingTrace);
   if (comptonTrace) traces.push(comptonTrace);
@@ -968,8 +1018,10 @@ function drawCombined() {{
   }};
 
   const comptonTraceCb = showComptonCombined ? _comptonTrace(isLog, yMax) : null;
+  const aboveMdaTraceCb = _aboveMdaTrace(cbX, cbSig);
 
   const tracesCb = [sigTrace, bgTrace, ...fitTraces];
+  if (aboveMdaTraceCb) tracesCb.push(aboveMdaTraceCb);
   if (unassignedTraceCb) tracesCb.push(unassignedTraceCb);
   if (missingTraceCb) tracesCb.push(missingTraceCb);
   if (comptonTraceCb) tracesCb.push(comptonTraceCb);
@@ -1168,23 +1220,52 @@ function renderReport() {{
     html += '<div class="report-summary-box report-fail" id="referenceWarnings"><b>Reference date warning</b><br>' +
       R.reference_warnings.map(w => _esc(w.message)).join('<br>') + '</div>';
   }}
+  if (R.detector_warning) {{
+    html += '<div class="report-summary-box report-fail" id="detectorWarning"><b>Detector mismatch warning</b><br>' +
+      _esc(R.detector_warning) + '</div>';
+  }}
+  if (R.background_ratio != null) {{
+    const bgMismatch = !!R.background_warning;
+    html += `<div class="report-summary-box${{bgMismatch ? ' report-fail' : ''}}" id="backgroundRatio"` +
+      `${{bgMismatch ? ' style="border:2px solid var(--text-accent)"' : ''}}>` +
+      `<b>Background ratio (median signal / scaled background):</b> ${{Number(R.background_ratio).toFixed(3)}}` +
+      `${{bgMismatch ? ' — MISMATCH' : ''}}</div>`;
+  }}
+  if (R.background_warning) {{
+    html += '<div class="report-summary-box report-fail" id="backgroundWarning"><b>Background mismatch warning</b><br>' +
+      _esc(R.background_warning) + '</div>';
+  }}
 
   // Isotopes / dose
   html += '<h2>Isotopes &amp; Dose Rate</h2>';
   if (R.has_efficiency === false) {{
     html += '<div class="report-note">No .geff efficiency file found — activity/dose not calculated.</div>';
   }} else if (R.isotopes && R.isotopes.length) {{
-    html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Lines</th><th>Peaks</th><th>Activity (Bq)</th><th>Dose (µSv/h)</th><th>Half-life</th></tr></thead><tbody>';
+    html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Lines (used / expected)</th><th>Peaks</th><th>Activity (Bq)</th><th>Dose (µSv/h)</th><th>Half-life</th></tr></thead><tbody>';
+    const anyBelow = R.isotopes.some(iso => iso.below_mda === true);
     for (const iso of R.isotopes) {{
       const lines = iso.lines || [];
-      const rowAttrs = lines.length
-        ? ` class="clickable-row" data-first-peak="${{_esc(lines[0])}}" onclick="selectPeakByName(this.dataset.firstPeak)"`
+      const below = iso.below_mda === true;
+      const rowClass = [lines.length ? 'clickable-row' : '', below ? 'report-below-mda' : ''].filter(Boolean).join(' ');
+      const rowAttrs = [
+        rowClass ? ` class="${{rowClass}}"` : '',
+        lines.length ? ` data-first-peak="${{_esc(lines[0])}}" onclick="selectPeakByName(this.dataset.firstPeak)"` : '',
+        below ? ' title="Activity is below the MDA (minimum line MDA)"' : ''
+      ].join('');
+      const lineCount = iso.n_expected_lines != null
+        ? `${{iso.n_lines}} / ${{iso.n_expected_lines}}`
+        : `${{iso.n_lines}}`;
+      const lineTitle = iso.n_expected_lines != null
+        ? ' title="Lines used in isotope activity fit / expected gamma lines (within measured range and report threshold)"'
         : '';
-      html += `<tr${{rowAttrs}}><td class="peak-link">${{_esc(iso.isotope)}}</td><td>${{iso.n_lines}}</td><td>${{_peakLinks(lines)}}</td>` +
-        `<td>${{_fmtSci(iso.activity)}} ± ${{_fmtSci(iso.activity_err)}}</td>` +
+      html += `<tr${{rowAttrs}}><td class="peak-link">${{_esc(iso.isotope)}}</td><td${{lineTitle}}>${{lineCount}}</td><td>${{_peakLinks(lines)}}</td>` +
+        `<td>${{_fmtSci(iso.activity)}} ± ${{_fmtSci(iso.activity_err)}}` +
+        `${{iso.mda_bq != null ? '<br><small>MDA ' + _fmtSci(iso.mda_bq) + ' Bq</small>' : ''}}</td>` +
         `<td>${{iso.dose.toExponential(3)}}${{iso.dose_err != null ? ' ± ' + _fmtSci(iso.dose_err) : ''}}</td><td>${{_fmtHalfLife(iso.half_life)}}</td></tr>`;
     }}
-    html += '</tbody></table><div class="report-note">Dose uncertainty shown reflects activity uncertainty only; dose coefficients and geometry add uncertainty.</div>';
+    html += '</tbody></table>' +
+      (anyBelow ? '<div class="report-note">Greyed-out rows are below the MDA (activity &lt; minimum line MDA) and should not be treated as detected.</div>' : '') +
+      '<div class="report-note">Dose uncertainty shown reflects activity uncertainty only; dose coefficients and geometry add uncertainty.</div>';
     html += `<div class="report-summary-box">Total dose rate at ${{R.distance_cm != null ? R.distance_cm.toFixed(0) : '?'}} cm: <b>${{R.total_dose.toExponential(3)}} µSv/h</b>`;
     if (R.contact_dose != null) html += ` &nbsp;|&nbsp; Contact (1 cm): <b>${{R.contact_dose.toExponential(3)}} µSv/h</b>`;
     html += ` &nbsp;|&nbsp; Annual (×8760 h): <b>${{R.annual_dose_uSv.toFixed(2)}} µSv/y (${{(R.annual_dose_uSv / 1000).toFixed(4)}} mSv/y)</b></div>`;
@@ -1231,17 +1312,26 @@ function renderReport() {{
   if (R.strl && R.strl.length) {{
     html += '<h2>StrlSchV Anlage 4 — Freigabeverechnung</h2>';
     html += `<div class="report-note" style="margin-bottom:6px">Sample mass: ${{R.mass_g != null ? R.mass_g.toFixed(1) : '?'}} g${{R.mass_source ? ' (' + _esc(R.mass_source) + ')' : ''}}</div>`;
-    html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Peaks</th><th>Activity (Bq)</th><th>±</th><th>Bq/g</th><th>FG Bq/g</th><th>Ratio ± error</th><th>Status</th></tr></thead><tbody>';
+    html += '<table class="report-table"><thead><tr><th>Isotope</th><th>Peaks</th><th>Activity (Bq)</th><th>Bq/g</th><th>MDA/g (Bq/g)</th><th>FG Bq/g</th><th>Ratio ± error</th><th>Status</th></tr></thead><tbody>';
     for (const r of R.strl) {{
       const lim = r.bq_g_limit == null ? 'UL' : r.bq_g_limit.toExponential(1);
       const ratio = r.ratio == null ? '—' : (_fmtSci(r.ratio) + (r.ratio_err != null ? ' ± ' + _fmtSci(r.ratio_err) : ''));
       const cls = r.status === 'FAIL' ? 'report-fail' : (r.status === 'OK' ? 'report-ok' : '');
       const lines = r.lines || [];
-      const rowAttrs = lines.length
-        ? ` class="clickable-row" data-first-peak="${{_esc(lines[0])}}" onclick="selectPeakByName(this.dataset.firstPeak)"`
-        : '';
-      html += `<tr${{rowAttrs}}><td class="peak-link">${{_esc(r.isotope)}}</td><td>${{_peakLinks(lines)}}</td><td>${{_fmtSci(r.activity)}}</td><td>${{_fmtSci(r.activity_err)}}</td>` +
-        `<td>${{_fmtSci(r.bq_g)}}</td><td>${{lim}}</td><td>${{ratio}}</td><td class="${{cls}}">${{_esc(r.status)}}</td></tr>`;
+      const below = r.below_mda === true;
+      const rowClass = [lines.length ? 'clickable-row' : '', below ? 'report-below-mda' : ''].filter(Boolean).join(' ');
+      const rowAttrs = [
+        rowClass ? ` class="${{rowClass}}"` : '',
+        lines.length ? ` data-first-peak="${{_esc(lines[0])}}" onclick="selectPeakByName(this.dataset.firstPeak)"` : '',
+        below ? ' title="Activity is below the MDA (minimum line MDA)"' : ''
+      ].join('');
+      const mdaPerG = r.mda_bq_g != null
+        ? r.mda_bq_g
+        : (r.mda_bq != null && R.mass_g ? r.mda_bq / R.mass_g : null);
+      html += `<tr${{rowAttrs}}><td class="peak-link">${{_esc(r.isotope)}}</td><td>${{_peakLinks(lines)}}</td>` +
+        `<td>${{_fmtSci(r.activity)}} ± ${{_fmtSci(r.activity_err)}}</td>` +
+        `<td>${{_fmtSci(r.bq_g)}}</td><td>${{mdaPerG != null ? _fmtSci(mdaPerG) : '—'}}</td>` +
+        `<td>${{lim}}</td><td>${{ratio}}</td><td class="${{cls}}">${{_esc(r.status)}}</td></tr>`;
     }}
     html += '</tbody></table>';
     const pass = R.strl_pass;
@@ -1301,7 +1391,7 @@ function renderReport() {{
   // Peak fit table
   html += '<h2>Peak Fits</h2>';
   if (PEAKS.length) {{
-    html += '<table class="report-table"><thead><tr><th>Peak</th><th>E (keV)</th><th>Fit area</th><th>Count area</th><th>F/C</th><th>Signif</th><th>χ²</th><th>Quality</th><th>Activity (Bq)</th><th>Dose (µSv/h)</th></tr></thead><tbody>';
+    html += '<table class="report-table"><thead><tr><th>Peak</th><th>E (keV)</th><th>Fit area</th><th>Count area</th><th>F/C</th><th>Signif</th><th>χ²</th><th>Quality</th><th>Activity (Bq)</th><th>MDA (Bq)</th><th>Dose (µSv/h)</th></tr></thead><tbody>';
     const sorted = [...PEAKS].sort((a, b) => a.energy - b.energy);
     for (const p of sorted) {{
       const q = p.quality || {{}};
@@ -1313,6 +1403,7 @@ function renderReport() {{
         `<td>${{p.significance.toFixed(1)}}σ</td><td>${{p.chi2_red.toFixed(2)}}</td>` +
         `<td class="${{cls}}">${{qStr}}</td>` +
         `<td>${{p.activity > 0 ? _fmtSci(p.activity) + ' ± ' + _fmtSci(p.activity_err) : '—'}}</td>` +
+        `<td>${{p.mda_bq != null ? _fmtSci(p.mda_bq) : '—'}}</td>` +
         `<td>${{p.dose ? p.dose.toExponential(3) : '—'}}</td></tr>`;
     }}
     html += '</tbody></table>';
@@ -1662,6 +1753,7 @@ function selectPeak(idx) {{
     <div class="item"><span class="label">σ (keV):</span><span class="value ${{qSigma}}">${{p.sigma}}${{p.sigma_at_bound ? ' *' : ''}}</span></div>
     <div class="item"><span class="label">Quality:</span><span class="value ${{overallClass}}">χ${{q.chi2 ? '✓' : '✗'}} σ${{q.sigma ? '✓' : '✗'}} R${{q.ratio ? '✓' : '✗'}} S${{q.significance ? '✓' : '✗'}} (${{q.n_fail || 0}} fail)</span></div>
     <div class="item"><span class="label">Activity:</span><span class="value">${{p.activity.toExponential(2)}} ± ${{p.activity_err.toExponential(2)}} Bq</span></div>
+    <div class="item"><span class="label">MDA (95%):</span><span class="value">${{p.mda_bq != null ? _fmtSci(p.mda_bq) + ' Bq' : '—'}}</span></div>
     <div class="item"><span class="label">Dose:</span><span class="value">${{p.dose.toExponential(2)}} µSv/h</span></div>
   `;
 

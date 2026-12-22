@@ -164,6 +164,16 @@ report:
   plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js
   expected_lines:
     min_relative_probability: 0.05
+  # Warn when total signal / live-time-scaled background counts fall outside
+  # this ratio range (strong sample continuum or a mismatched background).
+  background_mismatch:
+    ratio_min: 0.67
+    ratio_max: 1.5
+  # HISKP-specific Freimessung Laufzettel prefilling is disabled by default.
+  laufzettel:
+    enabled: false
+    template: null
+    compile_pdf: false
 
 # Optional detector spatial response (for extended/rectangular sources).
 # Keyed by detector name; see doc/spatial-response-calibration.md.

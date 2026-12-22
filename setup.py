@@ -30,7 +30,11 @@ setup(
     author_email=AUTHOR_EMAIL,
     maintainer_email=AUTHOR_EMAIL,
     packages=find_packages(include=["irrad_spectroscopy", "irrad_spectroscopy.*"]),
-    package_data={"irrad_spectroscopy": ["tables/*.yaml", "configs/*.yaml"]},
+    package_data={"irrad_spectroscopy": [
+        "tables/*.yaml",
+        "configs/*.yaml",
+        "templates/hiskp/*.tex",
+    ]},
     include_package_data=True,
     install_requires=requirements,
     extras_require={

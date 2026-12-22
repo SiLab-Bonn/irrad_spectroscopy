@@ -142,6 +142,10 @@ report:
   plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js
   expected_lines:
     min_relative_probability: 0.05
+  laufzettel:
+    enabled: true
+    template: templates/hiskp/Freimessung-Laufzettel.tex
+    compile_pdf: true
 spatial_response:
   D1:
     # Fitted point-source response from the Eu-152 spatial-variability scan

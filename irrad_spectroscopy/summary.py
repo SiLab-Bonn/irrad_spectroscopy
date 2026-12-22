@@ -136,6 +136,9 @@ def render_summary(entries, root, output_path, title=None):
             row = strl_by_iso.get(iso.get("isotope"), {})
             cls = "iso"
             title_attr = ""
+            if iso.get("below_mda") or row.get("below_mda"):
+                cls += " iso-below-mda"
+                title_attr = ' title="Activity is below the MDA"'
             if row.get("status") == "FAIL":
                 cls += " iso-fail"
                 ratio = row.get("ratio")
@@ -228,6 +231,7 @@ def render_summary(entries, root, output_path, title=None):
   a {{ color:#4fc3f7; text-decoration:none; }}
   a:hover {{ text-decoration:underline; }}
   .iso {{ display:inline-block; margin:1px 0; white-space:nowrap; }}
+  .iso-below-mda {{ opacity:0.5; filter:grayscale(1); }}
   .iso-fail {{ color:var(--accent); font-weight:700; background:rgba(233,69,96,0.15);
                border:1px solid var(--accent); border-radius:3px; padding:0 4px; }}
   .iso-manual {{ color:#e6b450; font-weight:600; border:1px dashed #e6b450;

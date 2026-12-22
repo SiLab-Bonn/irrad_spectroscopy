@@ -201,6 +201,15 @@ DEFAULT_CONFIG = {
         "expected_lines": {
             "min_relative_probability": 0.05,
         },
+        "background_mismatch": {
+            "ratio_min": 0.67,
+            "ratio_max": 1.5,
+        },
+        "laufzettel": {
+            "enabled": False,
+            "template": None,
+            "compile_pdf": True,
+        },
     },
     "spatial_response": {},
 }
@@ -260,6 +269,35 @@ def _resolve_estimation_calibration(cfg, yaml_path):
     estimation["calibration_file"] = str(p)
 
 
+def _resolve_laufzettel_template(cfg, yaml_path):
+    """Resolve a relative Laufzettel template path.
+
+    Relative paths are checked against the package directory first (so the
+    bundled HISKP template works regardless of the working directory), then
+    against the YAML file directory for site-specific overrides.
+    """
+    report = cfg.get("report")
+    if not isinstance(report, dict):
+        return
+    laufzettel = report.get("laufzettel")
+    if not isinstance(laufzettel, dict):
+        return
+    value = laufzettel.get("template")
+    if not value:
+        return
+    p = Path(str(value)).expanduser()
+    if not p.is_absolute():
+        package_candidate = Path(__file__).resolve().parent / p
+        yaml_candidate = Path(yaml_path).resolve().parent / p
+        if package_candidate.is_file():
+            p = package_candidate
+        elif yaml_candidate.is_file():
+            p = yaml_candidate
+        else:
+            p = package_candidate
+    laufzettel["template"] = str(p)
+
+
 def load_config(path=None, overrides=None):
     """Load YAML config and make it active.
 
@@ -300,6 +338,7 @@ def load_config(path=None, overrides=None):
             raise ValueError(f"Configuration file {yaml_path} must contain a mapping")
         _deep_merge(cfg, data)
         _resolve_estimation_calibration(cfg, yaml_path)
+        _resolve_laufzettel_template(cfg, yaml_path)
     if overrides:
         _deep_merge(cfg, overrides)
     _ACTIVE_CONFIG = _normalize_config(cfg)
@@ -323,6 +362,9 @@ def dump_config(path):
 
 
 # Initial active configuration is the bundled HISKP preset, independent of cwd.
-_ACTIVE_CONFIG = _normalize_config(
-    _deep_merge(deepcopy(DEFAULT_CONFIG), yaml.safe_load(DEFAULT_BUNDLED_CONFIG.read_text(encoding="utf-8")) or {})
+_ACTIVE_CONFIG = _deep_merge(
+    deepcopy(DEFAULT_CONFIG),
+    yaml.safe_load(DEFAULT_BUNDLED_CONFIG.read_text(encoding="utf-8")) or {},
 )
+_resolve_laufzettel_template(_ACTIVE_CONFIG, DEFAULT_BUNDLED_CONFIG)
+_ACTIVE_CONFIG = _normalize_config(_ACTIVE_CONFIG)

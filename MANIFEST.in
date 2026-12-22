@@ -5,3 +5,4 @@ recursive-include irrad_spectroscopy/tables *.yaml
 recursive-include examples *.py *.ipynb
 recursive-include tests *.py *.yaml *.mcd *.txt
 recursive-include irrad_spectroscopy/configs *.yaml
+recursive-include irrad_spectroscopy/templates *.tex

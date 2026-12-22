@@ -106,6 +106,7 @@ def plot_combined(
     title="Signal + Background (scaled)",
     found_peaks=None,
     scale=1.0,
+    activities=None,
 ):
     """Overlay signal and (scaled) background on a single log-y plot.
 
@@ -128,6 +129,8 @@ def plot_combined(
         Plot title.
     found_peaks : dict, optional
         Fitted peaks (as returned by ``fit_peaks``) used for annotations.
+    activities : dict, optional
+        Per-peak activity info; peaks with activity > mda_bq are marked.
     """
     import matplotlib
     if not show:
@@ -188,6 +191,27 @@ def plot_combined(
                 rotation=90, fontsize=6, ha="center", va="top",
                 color="C2",
             )
+        if activities:
+            marker_label_used = False
+            for name, pk in found_peaks.items():
+                act = activities.get(name) or {}
+                mda = act.get("mda_bq")
+                try:
+                    if mda is None or float(act.get("activity", 0)) <= float(mda):
+                        continue
+                    mu = float(pk["peak_fit"]["popt"][0])
+                    height = float(pk["peak_fit"]["popt"][-1])
+                except (KeyError, TypeError, IndexError, ValueError):
+                    continue
+                # Use the signal level at the peak position as marker height.
+                idx = int(np.argmin(np.abs(np.asarray(energies) - mu)))
+                y_mark = max(float(sig[idx]), height, 1.0)
+                ax.scatter(
+                    [mu], [y_mark], s=42, marker="o",
+                    facecolor="#00bcd4", edgecolor="white", linewidth=0.8,
+                    zorder=7, label=None if marker_label_used else "Peaks above MDA",
+                )
+                marker_label_used = True
 
     ax.legend(loc="upper right")
     fig.subplots_adjust(left=0.07, right=0.98, top=0.93, bottom=0.10)
@@ -199,7 +223,8 @@ def plot_combined(
         plt.close()
 
 
-def plot_fitted(energies, net_counts, found_peaks, bkg, output_path, show=False, title=None):
+def plot_fitted(energies, net_counts, found_peaks, bkg, output_path, show=False, title=None,
+                activities=None):
     """Plot fitted spectrum with peak fits.
 
     Parameters
@@ -218,6 +243,8 @@ def plot_fitted(energies, net_counts, found_peaks, bkg, output_path, show=False,
         Show plot interactively
     title : str, optional
         Plot title
+    activities : dict, optional
+        Per-peak activity info; peaks with activity > mda_bq are marked.
     """
     import matplotlib
     if not show:
@@ -248,6 +275,7 @@ def plot_fitted(energies, net_counts, found_peaks, bkg, output_path, show=False,
 
     colors = plt.cm.tab10(np.linspace(0, 1, min(len(found_peaks), 10)))
     color_cycle = [colors[i % len(colors)] for i in range(len(found_peaks))]
+    marker_label_used = False
 
     for (name, pk), color in zip(
         sorted(found_peaks.items(), key=lambda x: x[1]["peak_fit"]["popt"][0]),
@@ -273,6 +301,20 @@ def plot_fitted(energies, net_counts, found_peaks, bkg, output_path, show=False,
 
         label_text = f"{name}\n{mu:.1f} keV"
         y_text = height + bkg_local[np.argmin(np.abs(x_fit - mu))]
+        if activities:
+            act = activities.get(name) or {}
+            mda = act.get("mda_bq")
+            try:
+                if mda is not None and float(act.get("activity", 0)) > float(mda):
+                    ax.scatter(
+                        [mu], [max(y_text, 1.0)], s=42, marker="o",
+                        facecolor="#00bcd4", edgecolor="white", linewidth=0.8,
+                        zorder=7,
+                        label=None if marker_label_used else "Peaks above MDA",
+                    )
+                    marker_label_used = True
+            except (TypeError, ValueError):
+                pass
         ax.annotate(
             label_text, xy=(mu, y_text), xytext=(0, 12),
             textcoords="offset points", fontsize=6, ha="center", va="bottom",
