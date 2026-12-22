@@ -1,13 +1,26 @@
-# example checkpoints
+# Example checkpoints / output
 examples/.ipynb_checkpoints/
-# example output folder
 examples/output/
-# pyc
-*.pyc
-# pycharm
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+*.wheel
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+venv/
+.venv/
+
+# Editors / IDEs
 .idea/
-# eclipse
+.vscode/
 .project
 .pydevproject
-# egg-info folder
-irrad_spectroscopy.egg-info/
+*.swp

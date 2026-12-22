@@ -1,6 +1,6 @@
 #######################################################################
 # Collection of functions for general gamma spectroscopy, written to  #
-# analyse spectrum of samples irradiated at the HISKP Bonn cyclotron. #
+# general gamma/X-ray spectroscopy analysis utilities.                            #
 # Main function is fit_spectrum which identifies peaks in given data. #
 #######################################################################
 
@@ -862,10 +862,15 @@ def validate_isotopes(peaks, table=isp.gamma_table, e_max=None):
 
         # if peaks are scaled for efficiency the activities must increase
         elif all(peaks[pn]['activity']['calibrated'] for pn in current_in_sample):
-            # helper funcs and vars
-            _tmp = [None] * len(current_in_sample)
-            for k in current_in_sample.keys():
-                _tmp[int(k.split('_')[-1])] = k
+            # helper funcs and vars: order sample lines by gamma-table index
+            # (works even when only a subset of line indices is present)
+            _tmp = [
+                k
+                for k, _ in sorted(
+                    current_in_sample.items(),
+                    key=lambda kv: int(kv[0].split("_")[-1]),
+                )
+            ]
             _f = lambda x: peaks[x]['activity']['nominal']
             _g = lambda y: peaks[y]['activity']['sigma']
             _bool_arr = [_f(_tmp[j]) + _g(_tmp[j]) >= _f(_tmp[j+1]) - _g(_tmp[j+1]) for j in range(len(_tmp)-1)]
@@ -999,3 +1004,209 @@ def get_dose(peaks, distance, time=None, material='air'):
     dose['sigma'] **= 0.5
 
     return dose
+
+
+def subtract_background(sig_counts, bg_counts, sig_live, bg_live):
+    """Scale background counts to signal live-time and subtract.
+
+    Parameters
+    ----------
+    sig_counts : ndarray
+        Signal spectrum counts
+    bg_counts : ndarray
+        Background spectrum counts
+    sig_live : float
+        Signal live time in seconds
+    bg_live : float
+        Background live time in seconds
+
+    Returns
+    -------
+    net_counts : ndarray
+        Background-subtracted counts (clipped to >= 0)
+    scale : float
+        Scale factor applied to background
+    """
+    scale = sig_live / bg_live
+    net = sig_counts.astype(float) - bg_counts.astype(float) * scale
+    net = np.clip(net, 0, None)
+    return np.round(net).astype(int), scale
+
+
+def fit_peak(x, y, mu_est, sigma_est, bkg_est, yerr=None, mu_tol=None):
+    """Fit a single Gaussian peak plus a local linear background.
+
+    The model ``gauss + linear`` is fitted simultaneously to the data with
+    inverse-variance weights, so the local background is constrained by the
+    full (wide) fit window on both sides of the peak instead of a handful of
+    edge channels. The fit window is chosen from the initial width estimate
+    and then adapted to the fitted width.
+
+    Parameters
+    ----------
+    x : ndarray
+        Energy values (keV)
+    y : ndarray
+        Count values (net counts)
+    mu_est : float
+        Estimated peak position (keV)
+    sigma_est : float
+        Estimated peak width (keV)
+    bkg_est : float
+        Estimated background level at peak position
+    yerr : ndarray, optional
+        Standard deviation of ``y`` per channel (statistical error). If not
+        given, ``sqrt(max(y, 1))`` is used as a Poisson-like estimate.
+    mu_tol : float, optional
+        Maximum allowed shift of the fitted peak centre from ``mu_est`` in keV.
+        Defaults to ``fitting.mu_tolerance_keV`` from the active configuration.
+
+    Returns
+    -------
+    result : dict or None
+        Dictionary with fit parameters, errors, integration limits, and
+        background info. None if fit failed.
+    """
+    from irrad_spectroscopy.config import get_config
+
+    fit_cfg = get_config().get("fitting", {})
+    fit_half_sigma = fit_cfg.get("fit_half_sigma", 8.0)
+    fit_half_min = fit_cfg.get("fit_half_min_keV", 10.0)
+    fit_half_max = fit_cfg.get("fit_half_max_keV", 50.0)
+    if mu_tol is None:
+        mu_tol = fit_cfg.get("mu_tolerance_keV", 3.0)
+    mu_tol = float(mu_tol)
+    sigma_lo, sigma_hi = fit_cfg.get("sigma_bounds_keV", [0.3, 2.5])
+
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if yerr is not None:
+        yerr = np.asarray(yerr, dtype=float)
+    if len(x) != len(y) or len(x) < 5:
+        return None
+    step = x[1] - x[0] if len(x) > 1 else 1.0
+    if step == 0:
+        return None
+
+    def _window(half):
+        low = max(int(np.floor((mu_est - half - x[0]) / step)), 0)
+        high = min(int(np.ceil((mu_est + half - x[0]) / step)) + 1, len(x))
+        return low, high
+
+    # Model: Gaussian + linear background parameterised relative to mu_est so
+    # the slope and the background level at the peak are weakly correlated.
+    def _model(xv, mu, sigma, h, slope, level):
+        return gauss(xv, mu, sigma, h) + slope * (xv - mu_est) + level
+
+    sigma0 = float(np.clip(abs(sigma_est), sigma_lo + 1e-3, max(sigma_hi - 1e-3, sigma_lo + 2e-3)))
+    mu0 = float(np.clip(mu_est, mu_est - mu_tol + 1e-6, mu_est + mu_tol - 1e-6))
+
+    half = min(max(fit_half_sigma * abs(sigma_est), fit_half_min), fit_half_max)
+    best = None
+    p0_prev = None
+    fits = []
+    for iteration in range(2):
+        low, high = _window(half)
+        if high - low < 5:
+            return None
+        x_fit = x[low:high]
+        y_fit = y[low:high]
+        if yerr is not None:
+            err_fit = yerr[low:high]
+        else:
+            err_fit = np.sqrt(np.maximum(y_fit, 1.0))
+        err_fit = np.maximum(err_fit, 1e-6)
+        if not np.all(np.isfinite(err_fit)):
+            err_fit = np.where(np.isfinite(err_fit), err_fit, 1.0)
+
+        if p0_prev is not None:
+            p0 = p0_prev
+        else:
+            level0 = max(float(bkg_est), float(np.percentile(y_fit, 20)), 0.0)
+            h_est = max(float(y_fit.max()) - level0, 1.0)
+            p0 = (mu0, sigma0, h_est, 0.0, level0)
+
+        h_upper = max(p0[2] * 100.0, 100.0)
+        try:
+            popt_full, pcov = curve_fit(
+                _model,
+                x_fit,
+                y_fit,
+                p0=p0,
+                bounds=(
+                    [mu_est - mu_tol, sigma_lo, 0.0, -np.inf, 0.0],
+                    [mu_est + mu_tol, sigma_hi, h_upper, np.inf, np.inf],
+                ),
+                sigma=err_fit,
+                absolute_sigma=True,
+                maxfev=10000,
+            )
+        except Exception:
+            if best is not None:
+                break
+            return None
+
+        best = (x_fit, y_fit, err_fit, popt_full, pcov)
+        # Adapt the window to the fitted width and refit once if it changed.
+        if iteration == 0:
+            new_half = min(
+                max(fit_half_sigma * abs(popt_full[1]), fit_half_min),
+                fit_half_max,
+            )
+            if abs(new_half - half) > 0.1 * half:
+                half = new_half
+                p0_prev = popt_full
+                continue
+        break
+
+    if best is None:
+        return None
+    x_fit, y_fit, err_fit, popt_full, pcov = best
+
+    popt = popt_full[:3]
+    perr_full = np.sqrt(np.abs(np.diag(pcov)))
+    perr = perr_full[:3]
+    mu_fit, sigma_fit, h_fit = popt
+    slope_fit, level_fit = popt_full[3], popt_full[4]
+
+    # Reduced chi-squared using the statistical uncertainties of the data.
+    y_model = _model(x_fit, *popt_full)
+    residuals = y_fit - y_model
+    chi2 = np.sum((residuals / err_fit) ** 2)
+    ndf = max(len(x_fit) - 5, 1)
+    chi2_red = chi2 / ndf
+
+    # Check if sigma hit the bounds
+    sigma_at_bound = (popt[1] <= sigma_lo + 0.01) or (popt[1] >= sigma_hi - 0.01)
+
+    # Convert background back to the standard lin(x, a, b) = a*x + b form.
+    bkg_popt = (
+        float(slope_fit),
+        float(level_fit - slope_fit * mu_est),
+    )
+    var_slope = pcov[3, 3]
+    var_level = pcov[4, 4]
+    cov_slope_level = pcov[3, 4]
+    var_intercept = max(
+        var_level + (mu_est ** 2) * var_slope - 2.0 * mu_est * cov_slope_level,
+        0.0,
+    )
+    bkg_perr = (float(np.sqrt(var_slope)), float(np.sqrt(var_intercept)))
+
+    return {
+        "popt": tuple(float(v) for v in popt),
+        "perr": tuple(float(v) for v in perr),
+        "int_lims": (
+            float(mu_fit - 3.0 * abs(sigma_fit)),
+            float(mu_fit + 3.0 * abs(sigma_fit)),
+        ),
+        "background": {
+            "type": "local",
+            "popt": bkg_popt,
+            "perr": bkg_perr,
+        },
+        "chi2_red": float(chi2_red),
+        "sigma_at_bound": bool(sigma_at_bound),
+        "sigma_lo": float(sigma_lo),
+        "sigma_hi": float(sigma_hi),
+    }

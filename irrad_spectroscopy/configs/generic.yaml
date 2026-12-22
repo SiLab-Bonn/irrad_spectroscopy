@@ -1,0 +1,180 @@
+# Generic configuration template for irrad_spectroscopy.
+#
+# The built-in defaults are already institution-neutral. Copy this file and
+# adapt the sections below for your site, then run:
+#
+#   irrad-analyse-folder /path/to/folder --config my_config.yaml
+#
+# Or use a bundled preset: --config hiskp (Bonn/HISKP setup) or
+# --config generic (this file).
+
+# Optional detector registry: serial/header number -> detector name.
+# Filename detection uses paths.detector_name_regex; explicit --detector also works.
+detectors: {}
+
+paths:
+  # Detector tag pattern in measurement filenames (example matches "..._D1_30cm.Spe")
+  detector_name_regex: '(?:^|[_-])(D\d+)(?:[_-]|$)'
+  # Directories searched for .gcal/.geff calibration files
+  calibration_dirs: [Calibration, calibrations, Calibrations]
+  # Directories searched for background spectra
+  background_dirs: [background, backgrounds, Background, Untergrund, hintergrund]
+  background_keywords: [background, bg, untergrund, hintergrund]
+  calibration_keywords: [calib, calibration, eich]
+  read_mass_from_metadata: true
+
+calibration:
+  anchors:
+    - {name: K40, energy: 1460.83}
+    - {name: Tl208, energy: 2614.53}
+    - {name: Annih, energy: 511.0}
+  rough_peaks: [511.062, 1460.8]
+  tolerance_prop: 0.05
+  min_matches: 2
+
+isotopes:
+  # Expected isotopes used for fitting; add/remove for your application or pass
+  # --isotope on the command line. With --auto-identify, unassigned peaks can
+  # add isotopes from the complete gamma table automatically.
+  search: []
+  natural_background:
+    annihilation_511: 511.062
+    214_Bi_0: 1764.5
+    214_Pb_0: 351.9
+    208_Tl_0: 2614.5
+
+fitting:
+  sigma_keV: 0.65
+  sigma_bounds_keV: [0.3, 2.5]
+  mu_tolerance_keV: 3.0
+  mu_tolerance_fit_keV: 1.5
+  # Expected lines are rejected as "observed" when they lie too far from the
+  # nearest fitted peak. Matching tolerance is
+  #   min(mu_tolerance_keV,
+  #       max(line_match_tolerance_keV,
+  #           line_match_tolerance_frac * E,
+  #           line_match_sigma * sigma_fit))
+  line_match_tolerance_keV: 2.0
+  line_match_tolerance_frac: 0.001
+  line_match_sigma: 2.0
+  peak_search_keV: 3.0
+  fit_half_sigma: 8.0
+  fit_half_min_keV: 10.0
+  fit_half_max_keV: 50.0
+  peak_height_significance: 3.0
+  retry_expected_sigma: 3.0
+  retry_height_significance: 2.0
+  retry_mu_tolerance_keV: 2.0
+  quality:
+    chi2_max: 5.0
+    ratio_min: 0.15
+    ratio_max: 5.0
+    significance_min: 2.0
+
+auto_identify:
+  min_significance: 4.0
+  min_energy_keV: 20.0
+  match_tolerance_keV: 0.8
+  match_tolerance_frac: 0.0008
+  line_probability_min: 0.05
+  min_auto_add_energy_keV: 100.0
+  min_co_lines: 2
+  max_candidates: 5
+  # Naturally single-line nuclides (e.g. Cr-51) have no other library line
+  # above the corroboration threshold (n_expected == 0). They get confidence
+  # "single_line" and may be auto-added when the peak is significant, its line
+  # probability is high enough and it matches the line energy tightly:
+  #   |peak_energy - line_energy| <= max(single_line_tolerance_keV,
+  #                                      single_line_tolerance_frac * E)
+  # They are flagged as single-line identifications in the report.
+  single_line_tolerance_keV: 0.5
+  single_line_tolerance_frac: 0.0005
+  single_line_probability_min: 0.05
+  single_line_min_significance: 10.0
+  # Consider all passing candidates of an unassigned peak, not only the top one.
+  add_all_passing_candidates: false
+
+hypothesis:
+  # Feed plausible candidate isotopes from unassigned peaks into the global
+  # NNLS solver, even if they were not auto-added to isotopes.search.
+  include_candidate_pool: false
+  candidate_min_significance: 10.0
+  # Demote a fitted line whose individual activity differs from the isotope's
+  # global-fit activity by more than this factor and more than this many sigma.
+  line_consistency_factor: 100.0
+  line_consistency_sigma: 5.0
+
+background_filter:
+  sigma_window: 3.0
+  min_window_keV: 1.5
+  prominence_sigma: 3.0
+  max_signal_ratio: 1.5
+  sideband_sigma: 6.0
+  sideband_min_keV: 4.0
+
+# Compton review is enabled by default. Use "off" to disable it.
+# "annotate" records predicted edges/backscatter regions and observations in
+# the HTML Peak Review only; it never changes fits, isotopes, activity or dose.
+# "correct" is intentionally rejected until the local response model has been
+# validated on simulations and reference spectra (doc/compton-handling-plan.md).
+compton:
+  mode: auto  # off | annotate (local only) | auto | force
+  shadow_fit: true  # false disables both local and global shadow fits
+  estimation:
+    enabled: false  # HISKP-only local response fitting is disabled here
+    local_refit: true
+    suppress_continuum: true
+    full_spectrum: true
+    calibration_file: null
+    max_chi2_red: 2.0
+    max_activity_pull: 3.0
+  screening:
+    min_parent_significance: 30.0
+    min_parent_count_fraction: 0.05
+    min_continuum_significance: 5.0
+    min_edge_significance: 4.0
+    min_backscatter_significance: 4.0
+    min_supporting_indicators: 2
+  response:
+    max_parents: 3
+    min_energy_keV: 20.0
+    backscatter_sigma_keV: 3.0
+    backscatter_tail_keV: 10.0
+    multiple_power: 2.0
+    detectors: {}  # e.g. {D1: {backscatter_tail_keV: 12.0}} after calibration
+  min_parent_significance: 10.0
+  n_sigma: 3.0
+  margin_keV:
+    edge: 2.0
+    backscatter: 4.0
+
+# Regulatory checks are jurisdiction-specific.
+# "strlschv_de" implements German StrlSchV Anlage 4; "none" disables it.
+regulatory:
+  backend: none
+
+geometry:
+  distance_cm: 30.0
+  default_mass_g: 100.0
+  contact_distance_cm: 1.0
+  annual_hours: 8760.0
+
+report:
+  reference_warning_days: 30.0  # warn when calibration/background offset exceeds this
+  plotly_js: https://cdn.plot.ly/plotly-2.35.0.min.js
+  expected_lines:
+    min_relative_probability: 0.05
+  # Warn when total signal / live-time-scaled background counts fall outside
+  # this ratio range (strong sample continuum or a mismatched background).
+  background_mismatch:
+    ratio_min: 0.67
+    ratio_max: 1.5
+  # HISKP-specific Freimessung Laufzettel prefilling is disabled by default.
+  laufzettel:
+    enabled: false
+    template: null
+    compile_pdf: false
+
+# Optional detector spatial response (for extended/rectangular sources).
+# Keyed by detector name; see doc/spatial-response-calibration.md.
+spatial_response: {}
