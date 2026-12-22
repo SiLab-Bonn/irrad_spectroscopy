@@ -1,0 +1,268 @@
+% !TeX spellcheck = de
+% HISKP Freimessung Laufzettel template (source: Freimessung_Laufzettel.zip).
+% Automatic fields are marked with \lzfield / \lzstextfield placeholders and
+% BEGIN/END_LAUFZETTEL row blocks; unfilled placeholders compile as blank boxes.
+\documentclass[notitlepage,10pt]{article}
+\usepackage[margin=0.6cm]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[ngerman]{babel}
+\usepackage{amsmath}
+\usepackage{bm}
+\usepackage{amsfonts}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{csquotes}
+\usepackage{textcomp}
+\usepackage{marvosym}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage{tabularx}
+\usepackage{titlesec}
+\usepackage{tikz}
+\usepackage{tcolorbox}
+
+
+\usepackage{atbegshi,picture}
+%\AtBeginShipout{\AtBeginShipoutUpperLeft{%
+		%\put(\dimexpr\paperwidth-0.8cm\relax,-\paperheight+0.5cm){\makebox[0pt][r]{V.3.5, 04/22, J. Krause}}%
+%}}
+\setlength{\parindent}{0pt}
+\renewcommand*{\DefaultWidthofCheckBox}{1ex}
+\renewcommand*{\DefaultHeightofCheckBox}{1ex}
+\renewcommand*{\LayoutCheckField}[2]{%
+	#1 \parbox[\DefaultHeightofCheckBox]{\DefaultWidthofCheckBox}{#2}}
+\newcommand*{\SquareCheckBox}[1]{#1 $\square$}
+
+\titlespacing*{\section}{0pt}{2ex }{1ex }
+\titlespacing*{\subsection}{0pt}{1ex}{1ex}
+\newcommand{\ltextbox}[1]{\fcolorbox{black}{white}{\makebox[#1]{\phantom{\Large bla}}}}
+\newcommand{\textbox}[1]{\fcolorbox{black}{white}{\makebox[#1]{\phantom{ bla}}}}
+\newcommand{\stextbox}[1]{\fcolorbox{black}{white}{\makebox[#1]{\phantom{\scriptsize bla}}}}
+% Placeholders for automatically prefilled fields (renderer replaces these).
+\newcommand{\lzfield}[2]{\fcolorbox{black}{white}{\makebox[#2]{\phantom{\Large bla}}}}
+\newcommand{\lzstextfield}[2]{\fcolorbox{black}{white}{\makebox[#2]{\phantom{\scriptsize bla}}}}
+\newcommand{\lzfilled}[2]{\fcolorbox{black}{white}{\makebox[#1]{\scriptsize #2}}}
+\newcommand{\lzcellblank}[1]{\fcolorbox{black}{white}{\makebox[#1]{\phantom{ bla}}}}
+\newcommand{\lzcell}[2]{\fcolorbox{black}{white}{\makebox[#1]{\scriptsize #2}}}
+\begin{document}
+
+
+
+
+	
+	\begin{center}
+		{\normalfont\LARGE\bfseries\upshape Laufzettel: Freimessung nach \S35/\S36/\S58 StrlSchV}
+	\end{center}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{Erfassung und Historie:}
+    
+	\begin{minipage}{.99\linewidth} 
+		Erfassungsdatum: \fcolorbox{black}{white}{\phantom{PLATZHALTER}} \hfill
+		\textbf{Erfassungsnummer: }\fcolorbox{red}{white}{\makebox[.4\linewidth]{\phantom{\Large bla}}}\\
+		\textbf{Erfassungsaufkleber anbringen und ausfüllen!}
+	\end{minipage}
+
+	\hfill
+	{\noindent\scriptsize Erfassungsnummer: Herkunft (\textbf{P}I/\textbf{H}ISKP), Strahlenschutzbereich (\textbf{Z}yklotron, \textbf{N}uklidlabor, \textbf{M}assensep.) - Datum JJMMTT- lfd. Nr. in HISKP/PI von diesem Tag - S/L/P \& E/K anhängen.\par}
+    
+	\noindent
+	\begin{minipage}{.3\linewidth}
+		Kurzbeschreibung, Maße \& Gewicht:
+	\end{minipage}\hfill
+	\begin{minipage}{.7\linewidth}
+		\hfill
+		\fcolorbox{black}{white}{\makebox[.98\linewidth]{\phantom{\Large bla}}}
+	\end{minipage}
+    
+	Gegenstand befand sich in \dots \hfill \SquareCheckBox{der \textbf{P}eripherie eines Teilchenbeschleunigers}\\
+	\SquareCheckBox{einem radiochem. \textbf{L}abor/Strahlplatz}\hfill\SquareCheckBox{einem Überwachungsbereich}\hfill \SquareCheckBox{Primär\textbf{S}trahlnähe oder \emph{im} Primärstrahl}\\
+	\noindent 
+	Strahl von bis: \textbox{.1\linewidth}\hfill{Teilchen: }\textbox{.1\linewidth}\hfill Datum und SSB: \textbox{.3\linewidth}\\
+	{\scriptsize Peripherie eines Beschleunigers: Abstand zum Strahl $>$ 20 cm, Strahlnähe: Abstand zum Strahl $<$ 20 cm}
+    
+    Anlagen: \fcolorbox{red}{white}{\makebox[.5\linewidth]{\phantom{\Large bla}}}
+	\vspace{-.3cm}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{Suchmodus, Gefährdungsbeurteilung und Messprogramm}
+    
+	Gegenstand ist \hfill\SquareCheckBox{Repräsentant}\hfill\SquareCheckBox{repräsentiert}\hfill{durch Erfassungsnr.: }\stextbox{.25\linewidth}\\
+	Kontaminationsgefahr:\hfill\SquareCheckBox{unauffällig:}\hfill\SquareCheckBox{\textbf{E}rhöht:}\hfill\SquareCheckBox{\textbf{K}eine:}\hfill{Messprogr.: }\stextbox{.1\linewidth}\hfill{Genehmigt$^*$: }\stextbox{.1\linewidth}\\
+	\SquareCheckBox{\noindent Gerät in den letzten 7 Tagen geprüft?}\hfill{Untergr.rate $\alpha/\beta\gamma$: }\stextbox{.1\linewidth}\hfill{Max. Zählrate $\alpha/\beta\gamma$: }\stextbox{.1\linewidth}\hfill\\
+	Aktivität? \SquareCheckBox{kein Befund:}\hfill\SquareCheckBox{ja:}\hfill\SquareCheckBox{über Alarmschwelle}\hfill\SquareCheckBox{über 10fache Alarmschwelle (500 ips)}\hfill\\
+	{Anmerkungen: }\textbox{.5\linewidth}\hfill{Datum und Name: }\textbox{.2\linewidth}\\
+    
+	\vspace{-.3cm}
+    {\par\noindent\scriptsize Attribut (\textbf{K} oder \textbf{E}) an Erfassungsnummer anhängen! *: Die Auswahl von \textbf{K} erfordert eine Genehmigung in Form einer Unterschrift des SSB!\\
+		Messprogramm: Typ x\textbf{E}: intensiv; Typ \textbf{S,P,L}: standard; Typ x\textbf{K},\textbf{K}: reduziert. Für Repräsentierte wird das Messprogramm eine Stufe reduziert.\\ \textbf{Bei $>$ 500 ips: \enquote{radioaktiv, nicht öffnen} Stempel auf den Laufzettel!}\par}\noindent
+        
+	\textbf{Bei Befund (auch \boldmath{$<$} Alarmschwelle): In Folie verpacken \& \Radioactivity -\& ggf. neuen Erfassungsaufkleber anbringen!}
+	\vspace{-.2cm}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{Vor-Ort-Messungen}
+	\vspace{-.3cm}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\subsection{Qualitative Messungen/Screening \small(Tücher nur einseitig benutzen, vollflächig wischen.)}
+	\label{subsec:quant}
+    
+	Max. Fläche pro Tuch: \SquareCheckBox{$\leq \SI{0.1}{\m^2}$:} \SquareCheckBox{$\leq \SI{0.3}{\m^2}$:} \SquareCheckBox{$\leq \SI{1}{\m^2}$:}\hfill {Kommentar: } \stextbox{.15\linewidth}\\
+	{Lösungsmittel: }\stextbox{.15\linewidth} \hfill {Anzahl Screening-Tücher: }\stextbox{.15\linewidth}\\
+	
+	\vspace{-.3cm}{\noindent\scriptsize Wischtücher rückseitig nummerieren ($Tn$, $n=$Wischtuchnr.), ggf. gewischte Flächen mit {\color{red}rotem} Stift markieren \& nummerieren ($Tn$). Max. Fläche/Tuch: reduziert/minimal: $\SI{10000}{\centi\m^2}$; standard: $\SI{3000}{\centi\m^2}$; intensiv: $\SI{1000}{\centi\m^2}$. Tücher vor Messungen trocknen lassen. Alle Wischtücher mit Wischseite nach \emph{innen} falten und zusammen in einer Plastiktüte verpacken, Aufkleber mit Erfassungsnr. anbringen. \par}
+	\noindent 
+	\begin{tabular*}{\linewidth}{@{}ll@{\extracolsep{\fill}}|llllll@{}}
+		Analyse der & & LB124 SC: & \SquareCheckBox{Messung erfolgt:}& Kontaminiert?&\SquareCheckBox{ja ($\alpha$)}&\SquareCheckBox{ja ($\beta/\gamma$):}&\SquareCheckBox{kein Befund:}\\
+		Wischtücher&& $\alpha$-$\beta$-Zähler & \SquareCheckBox{Messung erfolgt:}& Kontaminiert?&\SquareCheckBox{ja ($\alpha$)}&\SquareCheckBox{ja ($\beta/\gamma$):}&\SquareCheckBox{kein Befund:}\\
+		&& HPGe-Detektor & \SquareCheckBox{Messung erfolgt:}& Kontaminiert?&\SquareCheckBox{ja ($\alpha$)}&\SquareCheckBox{ja ($\beta/\gamma$):}&\SquareCheckBox{kein Befund:}\\
+	\end{tabular*}\\
+	{Gefundene Isotope: }\textbox{.3\linewidth}\hfill{Datum und Name:}\textbox{.3\linewidth}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\subsection{Quantitative Messungen/Wischproben \small(vollflächig, nur nach Befund aus \ref{subsec:quant})}
+	\begin{minipage}{.5\linewidth}
+		\centering
+		\begin{tabular}{@{}lll}
+			Probe&Fläche&Beschreibung der Fläche\\
+			\textbox{.249\linewidth}&\textbox{.249\linewidth}&\textbox{.34\linewidth}\\
+			\textbox{.249\linewidth}&\textbox{.249\linewidth}&\textbox{.34\linewidth}\\
+		\end{tabular}
+	\end{minipage}
+	\hfill
+		\begin{minipage}{.5\linewidth}
+		\centering
+		\begin{tabular}{@{}lll}
+			Probe&Fläche&Beschreibung der Fläche\\
+			\textbox{.249\linewidth}&\textbox{.249\linewidth}&\textbox{.34\linewidth}\\
+			\textbox{.249\linewidth}&\textbox{.249\linewidth}&\textbox{.34\linewidth}\\
+		\end{tabular}
+	\end{minipage}\\
+	
+	\noindent
+	{Lösungsmittel: }\stextbox{0.1\linewidth} {\scriptsize Wischpadnr.: (Erfassungsnr. aus 1 ohne Probentyp) - W + lfd. Nr. $n$ der Probe von dem Teil. Beispiel: HZ-180502-34-W3. Beispiel Tabelle: W1 | $\SI{350}{\cm^2}$|Rohr (innen) \& Sacklöcher, Gewischte Flächen mit {\color{green} grünem} Stift markieren und beschriften (W$n$)!\par}
+	\noindent
+	\begin{tabularx}{\linewidth}{@{}XXXrrrr@{}}
+		$\alpha$-$\beta$-Zähler: & \SquareCheckBox{Messung erfolgt:} & Kontaminiert?&\SquareCheckBox{ja ($\alpha$):}&\SquareCheckBox{ja ($\beta/\gamma$):}&&\SquareCheckBox{kein Befund:}\\
+		HPGe-Detektor: & \SquareCheckBox{Messung erfolgt:} & Kontaminiert?&&\SquareCheckBox{ja:}&\SquareCheckBox{über FGW:}&\SquareCheckBox{kein Befund:}\\
+		Flüssigszintillator:&\SquareCheckBox{Messung erfolgt:} & Kontaminiert?&\SquareCheckBox{ja ($\alpha$):}&\SquareCheckBox{ja ($\beta$):}&\SquareCheckBox{Über FGW:}&\SquareCheckBox{kein Befund:}\\
+	\end{tabularx}\\
+	\noindent
+	
+	\begin{minipage}{.5\linewidth}
+		\noindent
+		\begin{tabular}{@{}llll}
+			Nuklid&Aktivität&Fläch.-akt.&FGW\\
+			\textbox{.2\linewidth}&\textbox{.19\linewidth}&\textbox{.195\linewidth}&\textbox{.19\linewidth}\\
+			\textbox{.2\linewidth}&\textbox{.19\linewidth}&\textbox{.195\linewidth}&\textbox{.19\linewidth}\\
+		\end{tabular}
+	\end{minipage}
+	\hfill
+	\begin{minipage}{.5\linewidth}
+		\begin{tabular}{@{}llll@{}}
+			Nuklid&Aktivität&Fläch.-akt.&FGW\\
+	\textbox{.2\linewidth}&\textbox{.19\linewidth}&\textbox{.195\linewidth}&\textbox{.19\linewidth}\\
+			\multicolumn{4}{r@{}}{ \hfill\mbox{{Datum und Name: }\textbox{.6\linewidth}}}
+		\end{tabular}
+	\end{minipage}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\subsection{Messung mit Kontaminationsmonitor}
+	\begin{tabularx}{.99125\linewidth}{@{}XXXXXX@{}}
+		Inventarnummer:&\textbox{\linewidth}&Untergr.rate $\alpha/\beta\gamma$:&\textbox{\linewidth}&Letzter Test:&\textbox{.985\linewidth}\\
+		Beprobte Fläche:&\textbox{\linewidth}&Max.Rate $\alpha/\beta\gamma$:&\textbox{\linewidth}&$t_\text{Messung}/t_\text{Untergr.}$:&\textbox{.985\linewidth}\\
+	\end{tabularx}\\\\
+	\noindent
+	{\scriptsize Pro Messschritt mit Counter-Timer ($t_\text{Messung}\geq\SI{20}{\s}$), Untergrund $t_\text{Untergr.}\geq\SI{300}{\s}$. "Beprobte Fläche" bezieht sich auf die erreichbare Fläche in Prozent bei intensiv: 100\%; standard: 50\% reduziert: 25\%; minimal: 10\%. Gemessene Flächen ggf. mit {\color{blue} blauem} Stift markieren und mit Nettozählrate beschriften. \par}
+	
+	Aktivität? \SquareCheckBox{kein Befund:} \hfill\SquareCheckBox{ja:} \hfill\SquareCheckBox{über Alarmschwelle:}\hfill \mbox{{Datum und Name: \textbox{.15\linewidth}}}
+	\vspace{-.3cm}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{Klassifikation}
+	
+	\begin{tabularx}{\linewidth}{@{}XrlrXrrr@{}}
+		Gegenstand ist & &nachweislich aktiviert:&\SquareCheckBox{}&{evtl. aktiviert:}&\SquareCheckBox{}& nicht aktiviert$^\dagger$(nur Typ \textbf{Lx},\textbf{Px},\textbf{K}):&\SquareCheckBox{}\\
+		{evtl. kontaminiert$^\nabla$:}&\SquareCheckBox{}&{nachweislich kontaminiert:}&\SquareCheckBox{}&{nicht kontaminiert:}&\SquareCheckBox{}&\multicolumn{2}{r@{}}{Datum und SSB: \stextbox{0.1\linewidth}}
+	\end{tabularx}
+	
+	{\scriptsize $^\dagger$: zu diesem Zeitpunkt kann eine Aktivierung nur durch Betrachtung der Historie ausgeshclossen werden! $\nabla$: Evtl. kontaminiert darf unr bei unmöglicher indirekter Messung angegeben werden. In diesem Fall muss im Folgenden jede Aktivität als Kontamination \textbf{und} Aktivierung betrachtet werden.\par}
+	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{Analyse und Bewertung}
+	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\subsection{pXRF-Analyse und Nuklidvektor (NV) (nur Typ Sx und Px)}
+    
+	\noindent Legierung: \ltextbox{0.15\linewidth} \hfill Leitnuklide: \ltextbox{.6\linewidth}\vspace{.1cm}
+	no-$\gamma$-Aktivierung möglich? \SquareCheckBox{ja:} \SquareCheckBox{nein:} \hfill Datum und Name: \ltextbox{.4\linewidth}
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\subsection{Weitere Messschritte}
+    
+	\begin{itemize}
+		\setlength\itemsep{-.5em}
+		\item Bei möglicher no-$\gamma$-Aktivierung (oder Stichprobe): \hfill \SquareCheckBox{Materialprobe mit FLüssigszintillator:}
+		\item Gamma-Spektroskopie: \hfill \SquareCheckBox{mit HPGe-Detektor:}
+		\item Laut Abschnitt 4 weder kontaminiert noch aktiviert (\emph{nur} Typ \textbf{LK},\textbf{PK},\textbf{K}):\hfill\SquareCheckBox{keine:}
+	\end{itemize}
+    
+	Es liegen alle bisherigen Ergebnisse vor? \SquareCheckBox{ja:} \hfill {Datum, Name (SSB):} \textbox{.4\linewidth}
+	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{\boldmath{$\gamma$}-spektroskopische Messung \small(verpackte Teile nicht auspacken)}
+    
+	{Datum: }\lzstextfield{MEASUREMENT_DATE}{.1\linewidth}\hfill{Det. Ser. \#: }\lzstextfield{DETECTOR_SERIAL}{.1\linewidth}\hfill{Messzeit: }\lzstextfield{MEASUREMENT_LIVE_TIME}{.1\linewidth}\hfill{Abstand: }\lzstextfield{DISTANCE}{.1\linewidth}\hfill{Mat.-Dicke: }\stextbox{.1\linewidth}\\
+	Messgruppe? \SquareCheckBox{ja:} \SquareCheckBox{nein:}\hfill \phantom{ie} Gruppenteile:\hfill \stextbox{.45\linewidth} {Gr. Gewicht : }\stextbox{.09\linewidth}\\
+	{Messgeometrie: }\stextbox{.87\linewidth}\\
+    {Untergrund: }\lzstextfield{BACKGROUND}{.675\linewidth}\\
+	
+	{\scriptsize Die letzte Überprüfung der Energie- und Effizienzkalibrierung darf nicht älter als 1 Woche sein. Nur Materialien ähnlicher Zusammensetzung und Dicke zu Gruppen zusammenfassen. Erfassungsnr. aller anderen Gruppenteile angeben; Gruppengewicht $\geq\SI{3}{\kilo\g}$. Aktivität pro Nuklid nur an \textbf{einer} Linie mit hoher Energie und intensität bestimmen. Korrekturfaktor für diese Linie für vorliegendes Material in Absorptionstabellen nachschlagen. \par}
+	
+	\begin{tabularx}{\linewidth}{@{}XXXXXXX}
+		Nuklid & Linie & MDA & gemess. Akt. & Korrektur & max. Akt.& max. spez. Akt.\\
+% BEGIN_LAUFZETTEL:GAMMA_ROWS
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+% END_LAUFZETTEL:GAMMA_ROWS
+	\end{tabularx}
+    
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+	\section{Materialproben}
+	Materialproben: \hfill\ltextbox{0.8\linewidth}\\
+	
+	{\scriptsize Messergebnis anheften! Kodierung der Probe: Wie Wischprobe, nur mit M + lfd. Nr. der Probe. Bsp: HZ-180502-34-M1. Beschreibung in die Box: M1; Kabelmantel, 20 mg. Beschreibung des durchgeführten Verfahrens anheften! Bei Flüssigkeiten Materialprobe anstatt Screening! Entesprechend des Messprogramms durchführen!\par}
+    
+	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    \section{Zusammenfassung und Freigabe}
+    
+	\begin{tabularx}{\linewidth}{@{}XXXXXXX}
+		&\multicolumn{5}{c}{Freigabegrenzen in $\si{\becquerel\cm^{-2}}$ (Kontamination) oder $\si{\becquerel \g^{-1}}$ (Aktivierung)}&(Oberflächen-)\\
+		Nuklid& Kontamination&unbeschränkt&Rezyklierung&Verbrennung&Deponierung&Aktivität\\
+% BEGIN_LAUFZETTEL:FREIGABE_ROWS
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+	\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}&\textbox{\linewidth}\\
+% END_LAUFZETTEL:FREIGABE_ROWS
+	\end{tabularx}\\
+	
+	{\scriptsize Bei Kontamination nur Freigrenzen für Kontamination ausfüllen, bei Aktivierung nur diese, niemals alle gleichzeitig. Spalte 7: Einheit angeben.}\\
+	\resizebox{\linewidth}{!}{\begin{tabular}{@{}|lrrrr|@{}}
+			\hline
+			\textbf{Freigabe}: & \multicolumn{2}{l}{\SquareCheckBox{nicht benötigt (Nur Typ \textbf{PK},\textbf{LK},\textbf{K}):}}& \SquareCheckBox{Freigabe, nach...:} & \SquareCheckBox{keine:}\\
+			\hline
+			&\SquareCheckBox{\S 36 StrlSchV:}& \SquareCheckBox{zur Deponierung:}& \SquareCheckBox{zur Verbrennung:}&\SquareCheckBox{ur Metallrezyklierung:}\\
+			\hline
+			&\SquareCheckBox{\S 35 StrlSchV:}& \SquareCheckBox{Entfernung aus Kontrollb.:}& \SquareCheckBox{zur Herausgabe:}&\SquareCheckBox{zur Entsorgung:}\\
+			\hline
+			&\SquareCheckBox{\S 58 StrlSchV:}& \multicolumn{3}{r|}{\mbox{Ziel  (Institution): } \stextbox{.4\linewidth}}\\
+			&\multicolumn{2}{l}{\mbox{{Empfänger (Person): }} \stextbox{0.2\linewidth}}&\multicolumn{2}{r|}{\mbox{{Datum, Unterschrift: }\stextbox{0.2\linewidth}}}\\
+			\hline
+			& Verfahren: \SquareCheckBox{Einzelverfahren} & \SquareCheckBox{Standardverfahren}&\multicolumn{2}{r|}{\mbox{{Datum, Unterschrift: }\stextbox{0.2\linewidth}}}\\
+			\hline
+	\end{tabular}}
+	\vspace{.1cm}
+	
+{Datum und SSB: } \textbox{0.3\linewidth}\hfill
+{Unterschrift des  SSB: } \textbox{0.3\linewidth}\\
+\hspace{1cm}
+	
+\end{document}
